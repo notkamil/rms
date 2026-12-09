@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: checkin_test
+          POSTGRES_USER: checkin
+          POSTGRES_PASSWORD: checkin_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U checkin -d checkin_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      # Keep database tests isolated and leave live Google Sheets tests out of CI.
+      - name: PostgreSQL integration tests
+        run: |
+          for test in \
+            admin_auth admin_badges admin_config admin_dashboard admin_team_corrections \
+            badge_requests change_feed checkin_conflicts device_conflicts health \
+            import_snapshot installation_access operation_intake registration \
+            registration_updates replacement_badges schema text_edge_cases; do
+            database="ci_${test}_test"
+            docker exec "${{ job.services.postgres.id }}" createdb -U checkin "$database"
+            TEST_DATABASE_URL="postgres://checkin:checkin_ci@127.0.0.1:5432/$database" \
+              cargo test --locked --test "$test" -- --ignored --test-threads=1
+          done
+          docker exec "${{ job.services.postgres.id }}" createdb -U checkin ci_badge_observation_test
+          TEST_DATABASE_URL="postgres://checkin:checkin_ci@127.0.0.1:5432/ci_badge_observation_test" \
+            cargo test --locked --lib sheet_observation_records_reverse_transition_and_blocks_racing_intent -- --ignored
+          docker exec "${{ job.services.postgres.id }}" createdb -U checkin ci_checkin_delivery_test
+          TEST_DATABASE_URL="postgres://checkin:checkin_ci@127.0.0.1:5432/ci_checkin_delivery_test" \
+            cargo test --locked --lib edit_during_delivery_retains_the_delivered_baseline_and_pending_new_version -- --ignored
+
+  admin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - run: ./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest assembleRelease
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment configuration
+        run: |
+          docker compose --env-file .env.production.example config --quiet
+          docker compose --env-file .env.production.example -f compose.yaml -f compose.proxy.yaml config --quiet
+      - name: Build deployment images
+        run: docker compose --env-file .env.production.example build

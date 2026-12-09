@@ -1,0 +1,3 @@
+# Material Symbols Outlined
+
+The `ic_overview_*`, `ic_badge_*`, `ic_checkin_*`, `ic_registration_*`, and `ic_operation_arrow_forward` Android VectorDrawable files in `app/src/main/res/drawable/` derive from Google Material Symbols Outlined 24 px assets downloaded from `https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/<name>/default/24px.xml`. Their `colorControlNormal` vector tint was replaced with a neutral Android black tint so the app no longer needs the theme attribute formerly supplied transitively by a camera dependency; Compose applies the visible semantic tint. The source repository is [google/material-design-icons](https://github.com/google/material-design-icons); its Apache 2.0 license is included beside this notice.

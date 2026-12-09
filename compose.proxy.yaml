@@ -1,0 +1,7 @@
+# Use with compose.yaml when an existing HTTPS reverse proxy owns ports 80/443.
+services:
+  web:
+    environment:
+      RMS_DOMAIN: ":80"
+    ports: !override
+      - "127.0.0.1:${RMS_LOCAL_PORT:-18080}:80"

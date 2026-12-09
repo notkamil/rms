@@ -1,0 +1,18 @@
+{
+  "contest_id": "00000000-0000-4000-8000-000000000001",
+  "contest_name": "Local test contest",
+  "spreadsheet_url": "https://docs.google.com/spreadsheets/d/TEST_SPREADSHEET_ID/edit?gid=0",
+  "sheet_gid": 0,
+  "columns": {
+    "number": "Number",
+    "univ": "Univ",
+    "team": "Team",
+    "con1": "Con1",
+    "con2": "Con2",
+    "con3": "Con3",
+    "organizer_comment": "Comment",
+    "registration_status": "STATUS",
+    "registration_comment": "REG_COMMENT",
+    "material_columns": ["TRD", "Dictionary"]
+  }
+}

@@ -1,0 +1,7 @@
+target
+*.log
+.env
+.env.*
+checkin-local.json
+checkin-test.example.json
+tests

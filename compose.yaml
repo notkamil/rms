@@ -1,0 +1,62 @@
+name: rms
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: rms
+      POSTGRES_USER: rms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rms -d rms"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  backend:
+    init: true
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgres://rms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rms
+      LISTEN_ADDR: 0.0.0.0:8080
+      ADMIN_ORIGIN: https://${RMS_DOMAIN:?Set RMS_DOMAIN in .env}
+      GOOGLE_CREDENTIAL_STORE: /var/lib/rms/credentials/service-account.json
+    volumes:
+      - google_credentials:/var/lib/rms/credentials
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  web:
+    build:
+      context: ./admin
+    environment:
+      RMS_DOMAIN: ${RMS_DOMAIN:?Set RMS_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  google_credentials:
+  caddy_data:
+  caddy_config:

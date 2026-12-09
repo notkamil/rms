@@ -1,0 +1,43 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.pem
+*.jks
+*.keystore
+*.p12
+*.pfx
+*service-account*.json
+**/secrets/
+# Rust
+/target/
+/backend/target/
+# Android
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+*.apk
+*.aab
+/android/install-local.sh
+/android/dev-checkin.properties
+/backend/checkin-local.json
+# JavaScript
+node_modules/
+/admin/dist/
+*.tsbuildinfo
+# Python development spikes
+__pycache__/
+*.pyc
+.venv/
+# Local data and editors
+.local/
+.idea/
+.vscode/
+*.log
+*.sqlite
+*.db
+*.dump
+*.sql.gz
+.DS_Store
