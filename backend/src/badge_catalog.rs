@@ -108,17 +108,16 @@ fn validate_append(before: &[CategoryConfig], desired: &[CategoryConfig]) -> Res
     {
         return Err("Existing badge categories cannot be changed or removed".into());
     }
-    let mut next_order = before
+    let next_order = before
         .iter()
         .map(|category| category.sort_order)
         .max()
         .unwrap_or(-1)
         + 1;
-    for category in &desired[before.len()..] {
-        if category.sort_order != next_order {
+    for (expected_order, category) in (next_order..).zip(&desired[before.len()..]) {
+        if category.sort_order != expected_order {
             return Err("New badge categories must be added after existing categories".into());
         }
-        next_order += 1;
     }
     Ok(())
 }
