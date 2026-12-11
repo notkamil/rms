@@ -50,6 +50,7 @@ struct RequestCreated {
 #[derive(Serialize)]
 struct ContestAccess {
     id: Uuid,
+    permissions: Vec<String>,
     name: String,
 }
 
@@ -505,10 +506,47 @@ pub async fn authenticate(pool: &PgPool, headers: &HeaderMap) -> Result<Uuid, St
     Ok(id)
 }
 
-pub async fn has_contest_grant(
+#[derive(Clone, Copy)]
+pub enum ContestPermission {
+    Registration,
+    HallAdmission,
+}
+
+impl ContestPermission {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Registration => "registration",
+            Self::HallAdmission => "hall_admission",
+        }
+    }
+}
+
+pub async fn has_contest_permission(
     tx: &mut Transaction<'_, Postgres>,
     installation_id: Uuid,
     contest_id: Uuid,
+    permission: ContestPermission,
+) -> Result<bool, String> {
+    if !active_installation(tx, installation_id).await? {
+        return Ok(false);
+    }
+    let grant: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM contest_access_grants
+         WHERE installation_id = $1 AND contest_id = $2 AND revoked_at IS NULL
+           AND $3 = ANY(permissions) FOR SHARE",
+    )
+    .bind(installation_id)
+    .bind(contest_id)
+    .bind(permission.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(grant.is_some())
+}
+
+async fn active_installation(
+    tx: &mut Transaction<'_, Postgres>,
+    installation_id: Uuid,
 ) -> Result<bool, String> {
     let active: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM registrar_installations WHERE id = $1 AND revoked_at IS NULL FOR SHARE",
@@ -517,7 +555,16 @@ pub async fn has_contest_grant(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    if active.is_none() {
+    Ok(active.is_some())
+}
+
+// Any active grant may read the complete contest and conflict details.
+pub async fn has_contest_grant(
+    tx: &mut Transaction<'_, Postgres>,
+    installation_id: Uuid,
+    contest_id: Uuid,
+) -> Result<bool, String> {
+    if !active_installation(tx, installation_id).await? {
         return Ok(false);
     }
     let grant: Option<Uuid> = sqlx::query_scalar("SELECT id FROM contest_access_grants WHERE installation_id = $1 AND contest_id = $2 AND revoked_at IS NULL FOR SHARE")
@@ -580,9 +627,9 @@ async fn status(
     let id = authenticate(&pool, &headers).await?;
     let installation = sqlx::query("SELECT display_name, public_code, revoked_at IS NOT NULL AS revoked FROM registrar_installations WHERE id = $1")
         .bind(id).fetch_one(&pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let contests = sqlx::query("SELECT c.id, c.name FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND g.revoked_at IS NULL AND EXISTS (SELECT 1 FROM registrar_installations i WHERE i.id = $1 AND i.revoked_at IS NULL) ORDER BY c.name")
+    let contests = sqlx::query("SELECT c.id, c.name, g.permissions FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND g.revoked_at IS NULL AND EXISTS (SELECT 1 FROM registrar_installations i WHERE i.id = $1 AND i.revoked_at IS NULL) ORDER BY c.name")
         .bind(id).fetch_all(&pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter().map(|row| ContestAccess { id: row.get("id"), name: row.get("name") }).collect();
+        .into_iter().map(|row| ContestAccess { id: row.get("id"), name: row.get("name"), permissions: row.get("permissions") }).collect();
     let contest_requests = sqlx::query("SELECT r.id, r.contest_id AS resource_id, c.name AS resource_name, r.state FROM contest_access_requests r JOIN contests c ON c.id = r.contest_id WHERE r.installation_id = $1 ORDER BY r.requested_at DESC")
         .bind(id).fetch_all(&pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter().map(|row| PendingAccess { id: row.get("id"), resource_id: row.get("resource_id"), resource_name: row.get("resource_name"), state: row.get("state") }).collect();
@@ -590,7 +637,7 @@ async fn status(
         .bind(id).fetch_all(&pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter().map(|row| BadgeAccess { id: row.get("badge_sheet_id"), role: row.get("role") }).collect();
     if !installation.get::<bool, _>("revoked") {
-        for row in sqlx::query("SELECT DISTINCT c.badge_sheet_id FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND g.revoked_at IS NULL AND c.badge_sheet_id IS NOT NULL")
+        for row in sqlx::query("SELECT DISTINCT c.badge_sheet_id FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND g.revoked_at IS NULL AND 'registration' = ANY(g.permissions) AND c.badge_sheet_id IS NOT NULL")
             .bind(id).fetch_all(&pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
             let badge_id: Uuid = row.get("badge_sheet_id");
             if !badges.iter().any(|badge| badge.id == badge_id) {

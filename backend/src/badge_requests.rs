@@ -154,7 +154,7 @@ async fn access(
     if direct.is_some() {
         return Ok(true);
     }
-    let inherited: Option<Uuid> = sqlx::query_scalar("SELECT g.id FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND c.badge_sheet_id = $2 AND g.revoked_at IS NULL LIMIT 1 FOR SHARE OF g")
+    let inherited: Option<Uuid> = sqlx::query_scalar("SELECT g.id FROM contest_access_grants g JOIN contests c ON c.id = g.contest_id WHERE g.installation_id = $1 AND c.badge_sheet_id = $2 AND g.revoked_at IS NULL AND 'registration' = ANY(g.permissions) LIMIT 1 FOR SHARE OF g")
         .bind(installation_id).bind(sheet_id).fetch_optional(&mut **tx).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(inherited.is_some())

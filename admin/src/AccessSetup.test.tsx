@@ -97,3 +97,45 @@ test('installation access includes devices without active contest or BADGES gran
   fireEvent.click(screen.getByRole('button', { name: 'Revoke installation' }))
   await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/access/installations/device-id/revoke', expect.objectContaining({ method: 'POST' })))
 })
+
+test.each([
+  ['registration', ['registration']],
+  ['hall_admission', ['hall_admission']],
+  ['both', ['registration', 'hall_admission']],
+] as const)('a contest approval requires a selection and sends %s permissions', async (choice, permissions) => {
+  const overview = { resources: [{ id: 'contest-a', kind: 'contest', name: 'Round A', code_configured: true }],
+    requests: [{ id: 'req', kind: 'contest', installation_id: 'device', display_name: 'Alice', resource_id: 'contest-a', resource_name: 'Round A', state: 'pending' }], grants: [] }
+  const fetchMock = vi.fn(async () => ({ ok: true, json: async () => overview }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<AccessSetup csrfToken="csrf" scope="contest" contestId="contest-a" />)
+  const approve = await screen.findByRole('button', { name: 'Approve' }) as HTMLButtonElement
+  expect(approve.disabled).toBe(true)
+  fireEvent.change(screen.getByRole('combobox', { name: 'Contest permissions' }), { target: { value: choice } })
+  fireEvent.click(approve)
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/access/requests/req/decision', expect.objectContaining({
+    headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf' }),
+    body: JSON.stringify({ kind: 'contest', decision: 'approved', permissions }),
+  })))
+})
+
+test('active contest permissions can be reduced or revoked without changing BADGES', async () => {
+  const overview = { resources: [{ id: 'contest-a', kind: 'contest', name: 'Round A', code_configured: true }],
+    requests: [], grants: [{ id: 'grant', kind: 'contest', installation_id: 'device', display_name: 'Alice', resource_id: 'contest-a',
+      resource_name: 'Round A', role: 'registrar', permissions: ['registration', 'hall_admission'] }] }
+  const fetchMock = vi.fn(async () => ({ ok: true, json: async () => overview }))
+  vi.stubGlobal('fetch', fetchMock)
+  vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
+  render(<AccessSetup csrfToken="csrf" scope="contest" contestId="contest-a" />)
+  const selector = await screen.findByRole('combobox', { name: 'Contest permissions' }) as HTMLSelectElement
+  expect(selector.value).toBe('both')
+  fireEvent.change(selector, { target: { value: 'hall_admission' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save permissions' }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/access/grants/grant/action', expect.objectContaining({
+    headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf' }),
+    body: JSON.stringify({ kind: 'contest', action: 'set_permissions', permissions: ['hall_admission'] }),
+  })))
+  fireEvent.click(screen.getByRole('button', { name: 'Revoke grant' }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/access/grants/grant/action', expect.objectContaining({
+    body: JSON.stringify({ kind: 'contest', action: 'revoke' }),
+  })))
+})

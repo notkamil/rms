@@ -357,10 +357,11 @@ async fn update_internal(
         return serde_json::from_value(saved.get("response_payload")).map_err(|e| e.to_string());
     }
     if require_grant
-        && !crate::installation_access::has_contest_grant(
+        && !crate::installation_access::has_contest_permission(
             &mut tx,
             actor.installation_id().ok_or("registrar_required")?,
             contest_id,
+            crate::installation_access::ContestPermission::Registration,
         )
         .await?
     {

@@ -22,7 +22,7 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 type SheetAccess<'a> = Result<(Option<&'a str>, &'a str), (StatusCode, Json<ApiError>)>;
 
 #[derive(Serialize)]
-struct ApiError {
+pub(crate) struct ApiError {
     error: String,
 }
 
@@ -85,7 +85,7 @@ async fn list_contest_teams(
     Ok((response_headers, Json(snapshot)))
 }
 
-fn sheet_access<'a>(state: &'a AuthState, kind: &str) -> SheetAccess<'a> {
+pub(crate) fn sheet_access<'a>(state: &'a AuthState, kind: &str) -> SheetAccess<'a> {
     let id = match kind {
         "checkin" => state.config.checkin_test_id.as_deref(),
         "badges" => state.config.badges_test_id.as_deref(),
@@ -123,7 +123,7 @@ fn sheet_access<'a>(state: &'a AuthState, kind: &str) -> SheetAccess<'a> {
     ))
 }
 
-fn configured_sheet_id(
+pub(crate) fn configured_sheet_id(
     url: &str,
     allowed: Option<&str>,
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -359,7 +359,7 @@ fn missing_headers(
     }
 }
 
-fn checkin_columns(mapping: &ColumnMapping) -> (Vec<&str>, Vec<&str>) {
+pub(crate) fn checkin_columns(mapping: &ColumnMapping) -> (Vec<&str>, Vec<&str>) {
     let mut source = vec![
         mapping.number.as_str(),
         mapping.univ.as_str(),

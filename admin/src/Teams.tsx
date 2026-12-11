@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { displayTime } from './displayTime'
-import { History } from './History'
+import { TeamStateCard } from './TeamStateCard'
 import { TeamEditor } from './TeamEditor'
 import { autoComment } from './teamSummary'
 import { t } from './i18n'
@@ -153,9 +153,8 @@ export function Teams({ contestId, selectedTeamId, editing = false, displayOffse
       <p><span>{t('fieldStatus')}</span><strong>{status(selected)}</strong></p>
     </div> : <p>{t('teamsNotRegistered')}</p>}
     {selected.organizer_comment.trim() && <p className="team-organizer-comment">{t('teamsOrganizerComment')}: {selected.organizer_comment}</p>}
-    <h2>{t('teamsOperationsHistory')}</h2>
-    <History contestId={contestId} teamId={selected.id} displayOffsetMinutes={displayOffsetMinutes}
-      refreshKey={refreshKey} hideToolbar onUpdatedAt={onHistoryUpdatedAt} />
+    <TeamStateCard key={selected.id} contestId={contestId} teamId={selected.id} displayOffsetMinutes={displayOffsetMinutes}
+      csrfToken={csrfToken} onRefresh={() => void refresh(true)} refreshKey={refreshKey} onUpdatedAt={onHistoryUpdatedAt} />
   </section>
 
   return <section className="contest-teams">

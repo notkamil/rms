@@ -276,10 +276,11 @@ async fn confirm_internal(
     }
 
     if require_grant
-        && !crate::installation_access::has_contest_grant(
+        && !crate::installation_access::has_contest_permission(
             &mut tx,
             actor.installation_id().ok_or("registrar_required")?,
             contest_id,
+            crate::installation_access::ContestPermission::Registration,
         )
         .await?
     {

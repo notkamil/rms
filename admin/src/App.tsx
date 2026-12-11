@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 're
 import { ContestSetup } from './ContestSetup'
 import { AccessSetup } from './AccessSetup'
 import { Dashboard } from './Dashboard'
+import { HallActivation } from './HallActivation'
+import { EventExport } from './EventExport'
 import { History } from './History'
 import { Teams } from './Teams'
 import { DisplayTimeSettings } from './DisplayTimeSettings'
@@ -299,7 +301,11 @@ export function App() {
               {t(({ overview: 'overviewTitle', teams: 'teamsTitle', access: 'accessTitle', operations: 'operationsTitle', history: 'historyTitle' } as const)[section])}
             </a>)}
           </nav>
-          {page.section === 'overview' && <Dashboard key={page.id} csrfToken={session.csrf_token} displayOffsetMinutes={displayOffsetMinutes} view="overview" contestId={page.id} materials={activeContest.materials ?? []} />}
+          {page.section === 'overview' && <>
+            <Dashboard key={page.id} csrfToken={session.csrf_token} displayOffsetMinutes={displayOffsetMinutes} view="overview" contestId={page.id} materials={activeContest.materials ?? []} />
+            <HallActivation key={`hall-admission:${page.id}`} contestId={page.id} contestName={activeContest.name} csrfToken={session.csrf_token} />
+            <EventExport key={`event-export:${page.id}`} contestId={page.id} csrfToken={session.csrf_token} onDraftCleared={() => { dirtyRef.current = false }} />
+          </>}
           {page.section === 'teams' && <Teams key={page.id} contestId={page.id} selectedTeamId={page.teamId} editing={page.editing}
             displayOffsetMinutes={displayOffsetMinutes} csrfToken={session.csrf_token} onDraftCleared={() => { dirtyRef.current = false }} />}
           {page.section === 'access' && <AccessSetup key={page.id} csrfToken={session.csrf_token} scope="contest" contestId={page.id} onDraftCleared={() => { dirtyRef.current = false }} />}

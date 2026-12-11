@@ -273,7 +273,20 @@ async fn upgrade_preserves_registrations_and_in_flight_work() {
     let conflict_path = format!("/api/contests/{contest}/teams/{conflict_team}/registrations");
     let duplicate = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,
         "source_revision":2,"base_version":0,"organizer_comment_ack":true,"free_comment":"Device copy"});
-    let conflict = phone(&app, &conflict_path, Some(&duplicate), StatusCode::CONFLICT).await;
+    // Seed a legacy conflict before grant permissions exist. The post-upgrade
+    // phone retry below goes through the authenticated route and original hash.
+    let conflict = serde_json::to_value(
+        icpc_check_in_backend::registration::confirm(
+            &pool,
+            contest,
+            conflict_team,
+            &serde_json::from_value(duplicate.clone()).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict["outcome"], "conflict");
     assert_eq!(conflict["reason"], "already_registered");
     assert!(conflict["conflict_id"].is_string());
 
@@ -352,6 +365,30 @@ async fn upgrade_preserves_registrations_and_in_flight_work() {
     for (table, rows) in &before {
         assert_eq!(after[table], *rows, "legacy table {table} changed");
     }
+    let upgraded = phone(&app, "/api/installations/me", None, StatusCode::OK).await;
+    let grants = upgraded["contests"].as_array().unwrap();
+    assert_eq!(grants.len(), 2);
+    for grant in grants {
+        assert_eq!(
+            grant["permissions"],
+            json!(["registration", "hall_admission"])
+        );
+    }
+    let revoked = app
+        .clone()
+        .oneshot(
+            Request::get("/api/installations/me")
+                .header("Authorization", format!("Bearer {}", "2".repeat(64)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let revoked: Value =
+        serde_json::from_slice(&to_bytes(revoked.into_body(), 100_000).await.unwrap()).unwrap();
+    assert_eq!(revoked["contests"], json!([]));
+    assert_eq!(revoked["badges"], json!([]));
     assert_eq!(legacy_api(&app, &contests).await, api);
     verify_statistics(&app, &cookie, &stats).await;
     let initial: Vec<(Uuid, String, i64, Value)> =

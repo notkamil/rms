@@ -1,0 +1,120 @@
+//! Read formatted team numbers and underlying cell values in a single snapshot.
+//! FORMATTED_VALUE alone hides formulas, zeroes and custom-formatted data.
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{sheets, sheets_pacing};
+
+pub trait EventSheets: Send + Sync {
+    fn read<'a>(&'a self, id: &'a str, gid: i64) -> BoxFuture<'a, Result<Grid, String>>;
+}
+
+pub(super) struct GoogleSheets<'a>(pub &'a str);
+
+impl EventSheets for GoogleSheets<'_> {
+    fn read<'a>(&'a self, id: &'a str, gid: i64) -> BoxFuture<'a, Result<Grid, String>> {
+        Box::pin(async move {
+            let (client, token) = sheets::google_token(
+                self.0,
+                "https://www.googleapis.com/auth/spreadsheets.readonly",
+            )
+            .await?;
+            // Target the immutable tab ID, never the initial import tab or a title.
+            let url = format!("https://sheets.googleapis.com/v4/spreadsheets/{id}:getByDataFilter");
+            let request = client.post(url).bearer_auth(token)
+                .query(&[("fields", "sheets(properties(sheetId,title,gridProperties(columnCount)),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue))))")])
+                .json(&json!({"dataFilters":[{"gridRange":{"sheetId":gid}}],"includeGridData":true}));
+            let response = sheets_pacing::send(
+                request,
+                id,
+                sheets_pacing::Kind::Read,
+                "Event export preview",
+            )
+            .await?;
+            if !response.status().is_success() {
+                return Err(format!("Sheets read returned {}", response.status()));
+            }
+            Grid::from_response(
+                response
+                    .json()
+                    .await
+                    .map_err(|_| "Invalid Sheets response")?,
+                gid,
+            )
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct Grid {
+    pub(super) title: String,
+    pub(super) column_count: usize,
+    pub(super) rows: Vec<Row>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Row {
+    #[serde(default)]
+    pub values: Vec<Cell>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Cell {
+    pub user_entered_value: Value,
+    pub effective_value: Value,
+    pub formatted_value: String,
+}
+
+impl Cell {
+    pub fn occupied(&self) -> bool {
+        !self.user_entered_value.is_null()
+            || !self.effective_value.is_null()
+            || !self.formatted_value.is_empty()
+    }
+
+    pub fn literal(&self) -> Option<&str> {
+        self.user_entered_value.get("stringValue")?.as_str()
+    }
+}
+
+impl Grid {
+    pub fn from_response(mut response: Value, gid: i64) -> Result<Self, String> {
+        let Some([sheet]) = response["sheets"].as_array_mut().map(Vec::as_mut_slice) else {
+            return Err("Missing or ambiguous CHECK-IN sheet".into());
+        };
+        let props = &sheet["properties"];
+        if props["sheetId"].as_i64() != Some(gid) {
+            return Err("CHECK-IN sheet changed".into());
+        }
+        let title = props["title"]
+            .as_str()
+            .ok_or("Missing sheet title")?
+            .to_owned();
+        let column_count = props["gridProperties"]["columnCount"]
+            .as_u64()
+            .ok_or("Missing grid width")? as usize;
+        let Some([grid]) = sheet["data"].as_array_mut().map(Vec::as_mut_slice) else {
+            return Err("Incomplete CHECK-IN grid".into());
+        };
+        if ["startRow", "startColumn"]
+            .iter()
+            .any(|key| grid[*key].as_u64().unwrap_or(0) != 0)
+        {
+            return Err("Unexpected CHECK-IN grid origin".into());
+        }
+        // An empty tab has no rowData. The planner will flag its missing headers.
+        let rows = match grid.get_mut("rowData") {
+            Some(rows) => {
+                serde_json::from_value(rows.take()).map_err(|_| "Invalid CHECK-IN rows")?
+            }
+            None => Vec::new(),
+        };
+        Ok(Self {
+            title,
+            column_count,
+            rows,
+        })
+    }
+}
