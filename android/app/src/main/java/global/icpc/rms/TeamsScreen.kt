@@ -57,6 +57,8 @@ internal fun TeamsScreen(
     updateMaterials: suspend (DevContestConfig, Team, String, Set<String>) -> ConfirmationResult,
     editComment: suspend (DevContestConfig, Team, String, String) -> ConfirmationResult,
     onFormStateChange: (Boolean) -> Unit,
+    canRegister: Boolean = true,
+    displayOffsetMinutes: Int = INITIAL_DISPLAY_OFFSET_MINUTES,
     refreshTick: Int = 0,
     recentOperations: List<OutgoingOperation> = emptyList(),
     overview: @Composable () -> Unit = {},
@@ -73,7 +75,7 @@ internal fun TeamsScreen(
     var reload by remember(config.contestId) { mutableIntStateOf(0) }
     var appliedRefreshTick by remember(config.contestId) { mutableIntStateOf(refreshTick) }
 
-    LaunchedEffect(config.contestId, reload, selectedNumber, refreshTick) {
+    LaunchedEffect(config.contestId, reload, selectedNumber, refreshTick, canRegister) {
         if (selectedNumber != null) return@LaunchedEffect
         val cacheOnly = refreshTick != appliedRefreshTick
         appliedRefreshTick = refreshTick
@@ -97,6 +99,8 @@ internal fun TeamsScreen(
     if (number != null) {
         TeamSearchScreen(
             config = config,
+            canRegister = canRegister,
+            displayOffsetMinutes = displayOffsetMinutes,
             loadSnapshot = loadSnapshot,
             confirmRegistration = confirmRegistration,
             editRegistration = editRegistration,
@@ -106,6 +110,7 @@ internal fun TeamsScreen(
             directoryMode = true,
             onBackToTeams = { onFormStateChange(false); selectedNumber = null; reload++ },
             initialSnapshot = snapshot,
+            cachedSnapshot = cachedSnapshot,
             refreshTick = refreshTick,
             onFormStateChange = onFormStateChange,
         )

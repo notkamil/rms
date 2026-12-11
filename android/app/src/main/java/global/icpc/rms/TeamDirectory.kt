@@ -21,9 +21,60 @@ internal data class Team(
     val receivedMaterials: Set<String> = emptySet(),
     val localOperationId: String? = null,
     val localOperationState: String? = null,
+    val state: TeamState? = null,
 ) {
     fun needsSheetsRefresh(): Boolean =
         registrationId != null && sheetsState in setOf("pending", "inflight")
+}
+
+internal data class TeamState(
+    val lastSequence: Long,
+    val latestAdmission: TeamHistoryEntry?,
+    val activeDisqualification: TeamHistoryEntry?,
+    val history: List<TeamHistoryEntry>,
+    val registrationId: String?,
+    val registrationVersion: Long?,
+)
+
+internal data class TeamHistoryEntry(
+    val id: String,
+    val sequence: Long?,
+    val kind: String,
+    val operationKind: String?,
+    val source: String,
+    val actorName: String,
+    val occurredAtMs: Long,
+    val receivedAtMs: Long,
+    val timeSource: String,
+    val reason: String?,
+    val outcome: String?,
+)
+
+private fun JsonObject.optionalString(key: String) = get(key)?.takeUnless { it.isJsonNull }?.asString
+
+private fun parseTeamState(json: JsonObject): TeamState {
+    fun event(item: JsonObject) = TeamHistoryEntry(
+        id = item.requiredString("id"),
+        sequence = item.get("sequence")?.takeUnless { it.isJsonNull }?.asLong,
+        kind = item.requiredString("kind"),
+        operationKind = item.optionalString("operation_kind"),
+        source = item.requiredString("source"),
+        actorName = item.requiredString("actor_name"),
+        occurredAtMs = item.get("occurred_at_ms").asLong,
+        receivedAtMs = item.get("received_at_ms").asLong,
+        timeSource = item.requiredString("time_source"),
+        reason = item.optionalString("reason"),
+        outcome = item.optionalString("outcome"),
+    )
+    fun current(key: String) = json.get(key)?.takeUnless { it.isJsonNull }?.let { event(it.asJsonObject) }
+    return TeamState(
+        registrationId = json.optionalString("registration_id"),
+        registrationVersion = json.get("registration_version")?.takeUnless { it.isJsonNull }?.asLong,
+        lastSequence = json.get("last_sequence").asLong,
+        latestAdmission = current("latest_admission"),
+        activeDisqualification = current("active_disqualification"),
+        history = json.getAsJsonArray("history").map { event(it.asJsonObject) },
+    )
 }
 
 internal data class MaterialType(
@@ -38,6 +89,7 @@ internal data class ContestSnapshot(
     val teams: List<Team>,
     val materialTypes: List<MaterialType> = emptyList(),
     val automaticBadgesConfigured: Boolean = false,
+    val hallAdmissionEnabled: Boolean = false,
 ) {
     fun findByNumber(number: String): Team? =
         if (number.length == 3 && number.all { it in '0'..'9' }) {
@@ -45,6 +97,23 @@ internal data class ContestSnapshot(
         } else {
             null
         }
+}
+
+// A dependent edit can predate the server accepting its confirmation. Keep
+// its optimistic version for subsequent edits, but never reuse stale server facts.
+internal fun ContestSnapshot.withRegistrationDrafts(drafts: Map<String, Team>, canRegister: Boolean): ContestSnapshot {
+    if (!canRegister || drafts.isEmpty()) return this
+    return copy(teams = teams.map { remote ->
+        val draft = drafts[remote.id] ?: return@map remote
+        remote.copy(
+            registrationVersion = draft.registrationVersion,
+            participantChanges = draft.participantChanges,
+            receivedMaterials = draft.receivedMaterials,
+            freeComment = draft.freeComment,
+            localOperationId = draft.localOperationId,
+            localOperationState = draft.localOperationState,
+        )
+    })
 }
 
 internal data class LocalContestView(val snapshot: ContestSnapshot, val fetchedAt: Long)
@@ -103,6 +172,7 @@ internal fun parseContestSnapshot(json: String): ContestSnapshot {
         }
         Team(
             id = item.requiredString("id"),
+            state = item.getAsJsonObject("team_state")?.let(::parseTeamState),
             number = number,
             univ = item.requiredString("univ"),
             name = item.requiredString("name"),
@@ -137,6 +207,7 @@ internal fun parseContestSnapshot(json: String): ContestSnapshot {
     }
     return ContestSnapshot(
         id = root.requiredString("id"),
+        hallAdmissionEnabled = root.get("hall_admission_enabled")?.asBoolean ?: false,
         name = root.requiredString("name"),
         teams = teams,
         automaticBadgesConfigured = root.get("automatic_badges_configured")?.asBoolean ?: false,
@@ -163,25 +234,74 @@ internal class TeamSnapshotClient(
     }
 
     fun loadRaw(contestId: String): String {
+        val snapshot = get(contestId, "snapshot")
+        return if (devRoute) snapshot else withTeamStates(contestId, snapshot)
+    }
+
+    fun withTeamStates(contestId: String, snapshot: String): String {
+        val states = get(contestId, "team-states")
+        // A remote write may land between the snapshot and state reads. Retry
+        // a torn pair once. If still inconsistent, keep the old cache and cursor.
+        return mergeTeamStates(contestId, snapshot, states) ?: requireNotNull(
+            mergeTeamStates(contestId, get(contestId, "snapshot"), get(contestId, "team-states"))
+        ) { "Team states changed during synchronization" }
+    }
+
+    fun hallAdmissionEnabled(contestId: String): Boolean {
+        val connection = open(contestId, "team-states", "HEAD")
+        try {
+            check(connection.responseCode == HttpURLConnection.HTTP_OK) { "Backend returned HTTP ${connection.responseCode}" }
+            return connection.getHeaderField("X-Hall-Admission-Enabled").toBooleanStrict()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun open(contestId: String, resource: String, method: String): HttpURLConnection {
         require(token.isNotBlank()) { "Installation token is not configured" }
         val prefix = if (devRoute) "/api/dev" else "/api"
-        val url = URL("${backendUrl.trimEnd('/')}$prefix/contests/$contestId/snapshot")
+        val url = URL("${backendUrl.trimEnd('/')}$prefix/contests/$contestId/$resource")
         require(url.protocol == "http" || url.protocol == "https") { "Unsupported backend URL" }
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
+        return (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = method
             connectTimeout = 5_000
             readTimeout = 10_000
             setRequestProperty("Authorization", "Bearer $token")
         }
+    }
+
+    private fun get(contestId: String, resource: String): String {
+        val connection = open(contestId, resource, "GET")
         try {
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("Backend returned HTTP ${connection.responseCode}")
-            }
+            check(connection.responseCode == HttpURLConnection.HTTP_OK) { "Backend returned HTTP ${connection.responseCode}" }
             return connection.inputStream.bufferedReader().use { it.readText() }
         } finally {
             connection.disconnect()
         }
     }
+}
+
+// Only the private cache is enriched. Older server snapshots remain readable.
+internal fun mergeTeamStates(contestId: String, snapshot: String, response: String): String? {
+    val root = JsonParser.parseString(snapshot).asJsonObject
+    val states = JsonParser.parseString(response).asJsonObject
+    require(root.requiredString("id") == contestId && states.requiredString("contest_id") == contestId) {
+        "Team states belong to another contest"
+    }
+    val rows = states.getAsJsonArray("teams")
+    val byTeam = rows.associate { it.asJsonObject.requiredString("team_id") to it.asJsonObject }
+    require(byTeam.size == rows.size()) { "Duplicate team states" }
+    val teams = root.getAsJsonArray("teams")
+    if (teams.size() != byTeam.size) return null
+    for (element in teams) {
+        val team = element.asJsonObject
+        val state = byTeam[team.requiredString("id")] ?: return null
+        if (team.optionalString("registration_id") != state.optionalString("registration_id") ||
+            team.optionalString("registration_version") != state.optionalString("registration_version")) return null
+        team.add("team_state", state)
+    }
+    root.addProperty("hall_admission_enabled", states.get("hall_admission_enabled").asBoolean)
+    return root.toString()
 }
 
 internal data class ContestChangePage(val nextAfter: Long, val hasMore: Boolean, val eventCount: Int,
@@ -237,7 +357,9 @@ internal class ContestChangesClient(private val backendUrl: String, private val 
             check(connection.responseCode == HttpURLConnection.HTTP_OK) {
                 "Backend returned HTTP ${connection.responseCode}"
             }
-            return parseContestBootstrap(connection.inputStream.bufferedReader().use { it.readText() }, contestId)
+            val bootstrap = parseContestBootstrap(connection.inputStream.bufferedReader().use { it.readText() }, contestId)
+            val client = TeamSnapshotClient(backendUrl, token, false)
+            return bootstrap.copy(snapshotJson = client.withTeamStates(contestId, bootstrap.snapshotJson))
         } finally {
             connection.disconnect()
         }

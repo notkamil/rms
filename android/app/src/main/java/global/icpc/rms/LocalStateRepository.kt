@@ -29,6 +29,7 @@ internal class LocalStateRepository(context: Context, private val installationSt
     private val gson = Gson()
     private val sender = LocalOperationDelivery(database)
     private val contestCacheMutex = Mutex()
+    private val activationByContest = mutableMapOf<Pair<String, String>, Boolean>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init { runCatching { LocalOperationDelivery.schedule(appContext) } }
@@ -50,6 +51,7 @@ internal class LocalStateRepository(context: Context, private val installationSt
         val operationId = UUID.randomUUID().toString()
         val body = conflictResolutionBody(conflict, operationId, identity.id, chosen)
         database.withTransaction {
+            requireRegistration(identity.id, conflict.contestId)
             dao.insertOperation(OutgoingOperation(operationId = operationId, installationId = identity.id,
                 serverUrl = identity.serverUrl, contestId = conflict.contestId, badgeSheetId = null,
                 targetKind = "team", targetId = conflict.teamId, kind = "conflict.resolve",
@@ -61,15 +63,21 @@ internal class LocalStateRepository(context: Context, private val installationSt
     }
 
     suspend fun retry(identity: InstallationIdentity): ManualUploadResult {
-        val candidates = dao.uploadCandidates(identity.id, identity.serverUrl)
-        if (candidates.isEmpty()) return ManualUploadResult.NothingToSend
-        // Explicit user retry also recovers receipts that older APKs incorrectly
-        // marked terminal when the backend lacked the new intake endpoint.
-        database.withTransaction {
-            dao.clearPermissionStops(identity.id, identity.serverUrl)
-            dao.resumePermissionPaused(identity.id, identity.serverUrl)
-            dao.retryIntakeRouteNotFound(identity.id, identity.serverUrl)
+        val candidates = database.withTransaction {
+            val access = cachedAccess(identity.id) ?: return@withTransaction emptyList()
+            val permitted = dao.uploadCandidates(identity.id, identity.serverUrl).filter(access::canRetry)
+            if (permitted.isNotEmpty()) {
+                dao.clearPermissionStops(identity.id, identity.serverUrl)
+                // uploadCandidates restricts rejected items to legacy intake route 404s.
+                for (item in permitted) {
+                    if (item.state == "paused" || item.state == "rejected") {
+                        dao.setOperationState(item.operationId, "pending", null)
+                    }
+                }
+            }
+            permitted
         }
+        if (candidates.isEmpty()) return ManualUploadResult.NothingToSend
         runCatching { LocalOperationDelivery.schedule(appContext) }
         var drain = sender.drain(identity)
         while (drain == DrainOutcome.More) {
@@ -106,7 +114,18 @@ internal class LocalStateRepository(context: Context, private val installationSt
         dao.access(installationId)?.let { gson.fromJson(it.json, InstallationAccessStatus::class.java) }
 
     suspend fun saveAccess(installationId: String, status: InstallationAccessStatus) {
-        dao.saveAccess(CachedAccess(installationId, gson.toJson(status), System.currentTimeMillis()))
+        database.withTransaction {
+            val prior = cachedAccess(installationId)
+            dao.saveAccess(CachedAccess(installationId, gson.toJson(status), System.currentTimeMillis()))
+            if (prior == status) return@withTransaction
+            dao.pauseUnauthorizedOperations(installationId, status)
+        }
+    }
+
+    private suspend fun requireRegistration(installationId: String, contestId: String) {
+        check(cachedAccess(installationId)?.canRegister(contestId) == true) {
+            appContext.getString(R.string.reason_permission_denied)
+        }
     }
 
     suspend fun cachedContest(installationId: String, contestId: String): LocalContestView? {
@@ -127,25 +146,40 @@ internal class LocalStateRepository(context: Context, private val installationSt
             client.page(contestId, after)
         }
         if (page.resyncRequired) return@withLock bootstrapContest(identity, contestId, client)
-        if (page.eventCount == 0) return@withLock false
-        val raw = withContext(Dispatchers.IO) {
-            TeamSnapshotClient(identity.serverUrl, identity.secret, false).loadRaw(contestId)
+        val directory = TeamSnapshotClient(identity.serverUrl, identity.secret, false)
+        val key = identity.id to contestId
+        if (page.eventCount == 0) {
+            // Old caches predate team state. Fetch once on upgrade. Activation
+            // is contest-wide, irreversible, and has no team feed position.
+            if (key !in activationByContest) {
+                val cached = dao.contest(identity.id, contestId)
+                cached?.let { JsonParser.parseString(it.json).asJsonObject.get("hall_admission_enabled") }
+                    ?.let { activationByContest[key] = it.asBoolean }
+            }
+            if (activationByContest[key] == true) return@withLock false
+            if (activationByContest[key] == false &&
+                !withContext(Dispatchers.IO) { directory.hallAdmissionEnabled(contestId) }) return@withLock false
         }
-        require(parseContestSnapshot(raw).id == contestId) { "Backend returned a different contest" }
+        val raw = withContext(Dispatchers.IO) { directory.loadRaw(contestId) }
+        val parsed = parseContestSnapshot(raw)
+        require(parsed.id == contestId) { "Backend returned a different contest" }
         database.withTransaction {
             dao.saveContest(CachedContest(identity.id, contestId, raw, System.currentTimeMillis()))
             dao.saveSyncCursor(SyncCursor(identity.id, contestId, page.nextAfter))
         }
+        activationByContest[key] = parsed.hallAdmissionEnabled
         true
     }
 
     private suspend fun bootstrapContest(identity: InstallationIdentity, contestId: String,
         client: ContestChangesClient): Boolean {
         val bootstrap = withContext(Dispatchers.IO) { client.bootstrap(contestId) }
+        val parsed = parseContestSnapshot(bootstrap.snapshotJson)
         database.withTransaction {
             dao.saveContest(CachedContest(identity.id, contestId, bootstrap.snapshotJson, System.currentTimeMillis()))
             dao.saveSyncCursor(SyncCursor(identity.id, contestId, bootstrap.cursor))
         }
+        activationByContest[identity.id to contestId] = parsed.hallAdmissionEnabled
         return true
     }
 
@@ -188,7 +222,7 @@ internal class LocalStateRepository(context: Context, private val installationSt
                 localOperationState = operation.state,
             )
         }
-        return base.copy(teams = base.teams.map { projected[it.id] ?: it })
+        return base.withRegistrationDrafts(projected, cachedAccess(installationId)?.canRegister(base.id) == true)
     }
 
     suspend fun badgeCategories(identity: InstallationIdentity, sheetId: String, client: BadgeApiClient): List<BadgeCategory> {
@@ -330,10 +364,13 @@ internal class LocalStateRepository(context: Context, private val installationSt
         database.withTransaction {
             val previous = dao.operation(operation.operationId)
             if (previous != null) {
-                require(previous.kind == operation.kind && previous.path == operation.path && previous.body == operation.body) {
+                require(previous.sameQueuedRequest(operation)) {
                     "Operation ID reused with different content"
                 }
                 return@withTransaction
+            }
+            if (operation.targetKind == "team") {
+                requireRegistration(operation.installationId, requireNotNull(operation.contestId))
             }
             val priorProjection = dao.projection(operation.installationId, operation.targetKind, operation.targetId)
             val prior = priorProjection?.let { dao.operation(it.operationId) }
@@ -391,7 +428,22 @@ internal fun intakeBody(operationId: String, installationId: String, teamId: Str
         addProperty("team_id", teamId)
         addProperty("kind", kind)
         add("payload", JsonParser.parseString(body).asJsonObject.apply {
+            // Persist the device clock once, before any direct or batch delivery.
+            addProperty("occurred_at_ms", System.currentTimeMillis())
             if (before != null) add("before_snapshot", before)
             if (after != null) add("after_snapshot", after)
         })
     }.toString()
+
+// A UI retry can rebuild the envelope after the first transaction committed.
+// Keep that first body (including its time, or lack of one on legacy rows).
+internal fun OutgoingOperation.sameQueuedRequest(retry: OutgoingOperation): Boolean {
+    if (operationId != retry.operationId || kind != retry.kind || path != retry.path ||
+        installationId != retry.installationId || serverUrl != retry.serverUrl || targetId != retry.targetId) return false
+    if (body == retry.body) return true
+    if (targetKind != "team" || !path.endsWith("/operations")) return false
+    fun command(json: String) = JsonParser.parseString(json).asJsonObject.apply {
+        getAsJsonObject("payload")?.remove("occurred_at_ms")
+    }
+    return command(body) == command(retry.body)
+}

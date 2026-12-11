@@ -141,7 +141,7 @@ internal interface LocalStateDao {
     @Query("UPDATE outgoing_operations SET state = 'pending', reason = NULL WHERE installationId = :installationId AND serverUrl = :serverUrl AND state = 'paused' AND reason = 'permission_denied'")
     suspend fun resumePermissionPaused(installationId: String, serverUrl: String): Int
 
-    @Query("UPDATE outgoing_operations SET state = 'paused', reason = 'permission_denied' WHERE installationId = :installationId AND serverUrl = :serverUrl AND state IN ('pending', 'sending') AND operationId != :rejectedId AND (:scopeKind = 'installation' OR (:scopeKind = 'contest' AND contestId = :scopeId) OR (:scopeKind = 'badges' AND badgeSheetId = :scopeId))")
+    @Query("UPDATE outgoing_operations SET state = 'paused', reason = CASE WHEN state = 'sending' AND path LIKE '/api/contests/%/operations' THEN 'receipt_unknown' ELSE 'permission_denied' END WHERE installationId = :installationId AND serverUrl = :serverUrl AND state IN ('pending', 'sending') AND operationId != :rejectedId AND (:scopeKind = 'installation' OR (:scopeKind = 'contest' AND contestId = :scopeId) OR (:scopeKind = 'badges' AND badgeSheetId = :scopeId))")
     suspend fun pausePermissionScope(installationId: String, serverUrl: String, scopeKind: String, scopeId: String, rejectedId: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -168,10 +168,13 @@ internal interface LocalStateDao {
     @Query("SELECT o.* FROM outgoing_operations o LEFT JOIN operation_dependencies d ON d.operationId = o.operationId LEFT JOIN outgoing_operations p ON p.operationId = d.predecessorId WHERE o.installationId = :installationId AND o.state IN ('pending', 'sending') AND (d.operationId IS NULL OR p.state IN ('accepted', 'resolved')) ORDER BY o.sequenceNo LIMIT :limit")
     suspend fun pendingOperations(installationId: String, limit: Int): List<OutgoingOperation>
 
+    @Query("SELECT * FROM outgoing_operations WHERE installationId = :installationId AND targetKind = 'team' AND state IN ('pending', 'sending')")
+    suspend fun unsentTeamOperations(installationId: String): List<OutgoingOperation>
+
     @Query("SELECT * FROM outgoing_operations WHERE installationId = :installationId AND serverUrl = :serverUrl AND state = 'conflict' AND contestId IS NOT NULL ORDER BY sequenceNo")
     suspend fun conflictedOperations(installationId: String, serverUrl: String): List<OutgoingOperation>
 
-    @Query("SELECT * FROM outgoing_operations WHERE installationId = :installationId AND serverUrl = :serverUrl AND state = 'queued' AND sequenceNo > :afterSequence ORDER BY sequenceNo LIMIT :limit")
+    @Query("SELECT * FROM outgoing_operations WHERE installationId = :installationId AND serverUrl = :serverUrl AND (state = 'queued' OR (state = 'paused' AND reason = 'receipt_unknown')) AND sequenceNo > :afterSequence ORDER BY sequenceNo LIMIT :limit")
     suspend fun queuedOperationsAfter(installationId: String, serverUrl: String, afterSequence: Long, limit: Int): List<OutgoingOperation>
 
     @Query("UPDATE outgoing_operations SET state = :state, reason = :reason, receivedAt = CASE WHEN :state IN ('queued', 'accepted') THEN COALESCE(receivedAt, :now) ELSE receivedAt END WHERE operationId = :operationId")

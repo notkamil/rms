@@ -142,6 +142,7 @@ private fun ConflictSlotFieldEditor(
     proposed: ParticipantChangeDraft?,
     choice: ConflictChoice?,
     manualValue: String,
+    canRegister: Boolean,
     onChoice: (ConflictChoice) -> Unit,
     onManualValue: (String) -> Unit,
 ) {
@@ -169,14 +170,14 @@ private fun ConflictSlotFieldEditor(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(display(currentValue), modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = { expanded = true }) { Text(stringResource(R.string.edit)) }
+                if (canRegister) TextButton(onClick = { expanded = true }) { Text(stringResource(R.string.edit)) }
             }
         } else {
             ConflictValue(stringResource(R.string.conflict_base), display(baseValue), baseValue != currentValue)
             ConflictValue(stringResource(R.string.conflict_server), display(currentValue), currentValue != proposedValue)
             ConflictValue(stringResource(R.string.conflict_phone), display(proposedValue), currentValue != proposedValue)
-            ConflictChoices(if (currentValue == proposedValue) choice ?: ConflictChoice.Server else choice, onChoice)
-            if (choice == ConflictChoice.Manual) {
+            if (canRegister) ConflictChoices(if (currentValue == proposedValue) choice ?: ConflictChoice.Server else choice, onChoice)
+            if (canRegister && choice == ConflictChoice.Manual) {
                 if (key.field == ConflictSlotField.Kind) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("" to R.string.conflict_kind_none,
@@ -203,6 +204,7 @@ internal fun ConflictResolutionScreen(
     materialTypes: List<MaterialType>,
     displayOffsetMinutes: Int,
     localState: LocalStateRepository,
+    canRegister: Boolean,
     onBack: () -> Unit,
     onQueued: () -> Unit,
 ) {
@@ -272,11 +274,11 @@ internal fun ConflictResolutionScreen(
         ConflictValue(stringResource(R.string.conflict_base), base.freeComment, base.freeComment != current.freeComment)
         ConflictValue(stringResource(R.string.conflict_server), current.freeComment, current.freeComment != proposed.freeComment)
         ConflictValue(stringResource(R.string.conflict_phone), proposed.freeComment, current.freeComment != proposed.freeComment)
-        ConflictChoices(if (current.freeComment == proposed.freeComment) commentChoice ?: ConflictChoice.Server else commentChoice, onChange = {
+        if (canRegister) ConflictChoices(if (current.freeComment == proposed.freeComment) commentChoice ?: ConflictChoice.Server else commentChoice, onChange = {
             commentChoice = it
             if (it == ConflictChoice.Manual) manualComment = current.freeComment
         })
-        if (commentChoice == ConflictChoice.Manual) OutlinedTextField(value = manualComment,
+        if (canRegister && commentChoice == ConflictChoice.Manual) OutlinedTextField(value = manualComment,
             onValueChange = { manualComment = it }, label = { Text(stringResource(R.string.volunteer_comment)) },
             modifier = Modifier.fillMaxWidth())
 
@@ -288,11 +290,11 @@ internal fun ConflictResolutionScreen(
             current.receivedMaterials != proposed.receivedMaterials)
         ConflictValue(stringResource(R.string.conflict_phone), showMaterials(proposed.receivedMaterials),
             current.receivedMaterials != proposed.receivedMaterials)
-        ConflictChoices(if (current.receivedMaterials == proposed.receivedMaterials) materialsChoice ?: ConflictChoice.Server else materialsChoice, onChange = {
+        if (canRegister) ConflictChoices(if (current.receivedMaterials == proposed.receivedMaterials) materialsChoice ?: ConflictChoice.Server else materialsChoice, onChange = {
             materialsChoice = it
             if (it == ConflictChoice.Manual) manualMaterials = current.receivedMaterials
         })
-        if (materialsChoice == ConflictChoice.Manual) {
+        if (canRegister && materialsChoice == ConflictChoice.Manual) {
             (materialTypes.filter { it.enabled }.map(MaterialType::key) + base.receivedMaterials +
                 current.receivedMaterials + proposed.receivedMaterials).distinct().sorted().forEach { key ->
                 Row { Checkbox(checked = key in manualMaterials,
@@ -314,7 +316,7 @@ internal fun ConflictResolutionScreen(
             } else {
                 ConflictSlotField.entries.forEach { field ->
                     val key = ConflictSlotFieldKey(slotNo, field)
-                    ConflictSlotFieldEditor(key, old, server, phone, slotChoices[key], manualValues[key].orEmpty(),
+                    ConflictSlotFieldEditor(key, old, server, phone, slotChoices[key], manualValues[key].orEmpty(), canRegister,
                         onChoice = { selected ->
                             slotChoices = slotChoices + (key to selected)
                             if (selected == ConflictChoice.Manual && key !in manualValues) {
@@ -327,7 +329,7 @@ internal fun ConflictResolutionScreen(
             HorizontalDivider()
         }
       }
-      if (detail != null && detail.resolvedAt == null && chosen != null) {
+      if (canRegister && detail != null && detail.resolvedAt == null && chosen != null) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SyncBackButton(::back, Modifier.weight(1f), enabled = !saving)

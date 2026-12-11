@@ -73,7 +73,6 @@ internal fun InstallationShell(
     var addingContest by rememberSaveable { mutableStateOf(false) }
     var addingBadges by rememberSaveable { mutableStateOf(false) }
     var activeContestId by remember { mutableStateOf(store.activeContestId()) }
-    var lastKnownContest by remember { mutableStateOf<AccessContest?>(null) }
     var selectedTab by rememberSaveable { mutableStateOf(if (identity == null) AppTab.Settings else AppTab.Registration) }
     var formOpen by remember { mutableStateOf(false) }
     var badgeFormOpen by remember { mutableStateOf(false) }
@@ -128,7 +127,6 @@ internal fun InstallationShell(
                 status = fresh
                 accessRefreshFailed = false
                 accessServerReachable = true
-                fresh.contests.firstOrNull { it.id == activeContestId }?.let { lastKnownContest = it }
                 if (!formOpen && activeContestId !in fresh.contests.map { it.id }) {
                     activeContestId = fresh.contests.firstOrNull()?.id
                     activeContestId?.let(store::selectContest)
@@ -141,6 +139,8 @@ internal fun InstallationShell(
 
     LaunchedEffect(formOpen, status) {
         val fresh = status ?: return@LaunchedEffect
+        if (!fresh.canRegister(activeContestId)) formOpen = false
+        if (fresh.badgeSheetId == null) badgeFormOpen = false
         if (!formOpen && activeContestId !in fresh.contests.map { it.id }) {
             activeContestId = fresh.contests.firstOrNull()?.id
             activeContestId?.let(store::selectContest)
@@ -198,11 +198,10 @@ internal fun InstallationShell(
         )
     }
 
-    val contest = status?.contests?.firstOrNull { it.id == activeContestId }
-        ?: lastKnownContest?.takeIf { formOpen && it.id == activeContestId }
+    val contest = status?.takeUnless { it.revoked }?.contests?.firstOrNull { it.id == activeContestId }
 
     val uploadAvailable = identity?.let { current -> allOperations.any { operation ->
-        operation.installationId == current.id && operation.serverUrl == current.serverUrl &&
+        status?.canRetry(operation) == true && operation.installationId == current.id && operation.serverUrl == current.serverUrl &&
             (operation.state in setOf("pending", "sending") ||
                 (operation.state == "paused" && operation.reason == "permission_denied") ||
                 (operation.state == "rejected" && operation.reason == "http_404" &&
@@ -450,7 +449,7 @@ internal fun InstallationShell(
             } else if (selectedTab == AppTab.Synchronization && identity != null && contest != null) {
                 LocalSyncScreen(identity!!, contest.id, contest.name, contestRefreshTick, localState,
                     displayOffset(status?.displayOffsetMinutes), overview,
-                    downloadPhase, uploadPhase, uploadAvailable, startDownload, startUpload) { formOpen = it }
+                    downloadPhase, uploadPhase, uploadAvailable, startDownload, startUpload, canRegister = contest.canRegister) { formOpen = it }
             } else if (contest == null) {
                 AppEmptyState(
                     title = stringResource(R.string.no_contest_title),
@@ -463,6 +462,8 @@ internal fun InstallationShell(
                 key(contest.id) {
                     TeamsScreen(
                         config = DevContestConfig(current.serverUrl, contest.id, contest.name, current.secret, true, devRoute = false),
+                        canRegister = contest.canRegister,
+                        displayOffsetMinutes = displayOffset(status?.displayOffsetMinutes),
                         refreshTick = contestRefreshTick,
                         recentOperations = allOperations,
                         overview = overview,
@@ -482,6 +483,8 @@ internal fun InstallationShell(
                 key(contest.id) {
                     TeamSearchScreen(
                         config = DevContestConfig(current.serverUrl, contest.id, contest.name, current.secret, true, devRoute = false),
+                        canRegister = contest.canRegister,
+                        displayOffsetMinutes = displayOffset(status?.displayOffsetMinutes),
                         initialSnapshot = overviewSnapshot,
                         refreshTick = contestRefreshTick,
                         overview = overview,

@@ -12,6 +12,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -30,6 +31,23 @@ internal data class DeliveryOutcome(val state: String, val reason: String? = nul
     val stopInstallation: Boolean = false)
 internal enum class DrainOutcome { Complete, More, Retry }
 
+// An interrupted intake POST may already have a receipt. After a downgrade
+// probe its immutable ID with GET instead of resubmitting or forgetting it.
+internal fun permissionHold(operation: OutgoingOperation, access: InstallationAccessStatus?): DeliveryOutcome? {
+    if (operation.targetKind != "team" || operation.state !in setOf("pending", "sending") ||
+        access?.canRetry(operation) == true) return null
+    val uncertain = operation.state == "sending" && operation.path.endsWith("/operations")
+    return DeliveryOutcome("paused", if (uncertain) "receipt_unknown" else "permission_denied")
+}
+
+internal suspend fun LocalStateDao.pauseUnauthorizedOperations(installationId: String, access: InstallationAccessStatus) {
+    // Include dependents waiting for their predecessor, not just dispatchable rows.
+    for (item in unsentTeamOperations(installationId)) {
+        val hold = permissionHold(item, access) ?: continue
+        setOperationState(item.operationId, hold.state, hold.reason)
+    }
+}
+
 internal fun resolvedConflictReason(detail: RegistrationConflict, localResolutionId: String?): String =
     if (detail.resolutionOperationId != null && detail.resolutionOperationId == localResolutionId)
         "conflict_resolved" else "conflict_resolved_elsewhere"
@@ -40,6 +58,10 @@ internal fun batchPrefix(operations: List<OutgoingOperation>): List<OutgoingOper
     return operations.takeWhile { it.path == first.path && it.serverUrl == first.serverUrl &&
         it.contestId == first.contestId && it.targetKind == "team" }
 }
+
+internal fun intakeBatchBody(operations: List<OutgoingOperation>): String = JsonObject().apply {
+    add("operations", JsonArray().also { array -> operations.forEach { array.add(JsonParser.parseString(it.body)) } })
+}.toString()
 
 internal fun parseBatchReceipt(body: String, sent: List<OutgoingOperation>): Map<String, DeliveryOutcome> {
     val expected = sent.map(OutgoingOperation::operationId).toSet()
@@ -111,18 +133,36 @@ internal fun classifyOperationResponse(kind: String, code: Int, body: String,
 internal class LocalOperationDelivery(private val database: LocalStateDatabase) {
     private val dao = database.localState()
     private var queuedStatusCursor = 0L
+    private val gson = Gson()
+
+    private suspend fun access(id: String) = dao.access(id)?.let {
+        gson.fromJson(it.json, InstallationAccessStatus::class.java)
+    }
 
     suspend fun drain(identity: InstallationIdentity): DrainOutcome = sendMutex.withLock {
         var remaining = MAX_SENDS_PER_DRAIN
         while (remaining > 0) {
-            val operations = batchPrefix(dao.pendingOperations(identity.id, remaining))
-            if (operations.isEmpty()) return@withLock DrainOutcome.Complete
+            val operations = database.withTransaction {
+                val rights = access(identity.id)
+                val ready = dao.pendingOperations(identity.id, remaining).filter { item ->
+                    val hold = permissionHold(item, rights)
+                    if (hold != null) dao.setOperationState(item.operationId, hold.state, hold.reason)
+                    hold == null
+                }
+                batchPrefix(ready).also { batch ->
+                    if (batch.firstOrNull()?.serverUrl == identity.serverUrl) {
+                        batch.forEach { dao.setOperationState(it.operationId, "sending", null) }
+                    }
+                }
+            }
+            if (operations.isEmpty()) {
+                return@withLock if (dao.nextOperation(identity.id) == null) DrainOutcome.Complete else DrainOutcome.More
+            }
             if (operations.first().serverUrl != identity.serverUrl) {
                 dao.setOperationState(operations.first().operationId, "blocked", "backend_changed")
                 remaining--
                 continue
             }
-            operations.forEach { dao.setOperationState(it.operationId, "sending", null) }
             val outcomes = try {
                 withContext(Dispatchers.IO) {
                     if (operations.size == 1) mapOf(operations.first().operationId to send(identity, operations.first()))
@@ -135,12 +175,17 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
             }
             var retry = false
             database.withTransaction {
+                val rights = access(identity.id)
                 for (operation in operations) {
-                    val outcome = outcomes[operation.operationId] ?: DeliveryOutcome("pending")
+                    val result = outcomes[operation.operationId] ?: DeliveryOutcome(
+                        if (operation.path.endsWith("/operations")) "sending" else "pending")
+                    val outcome = if (result.state in setOf("pending", "sending")) {
+                        permissionHold(operation.copy(state = result.state), rights) ?: result
+                    } else result
                     dao.setOperationState(operation.operationId, outcome.state, outcome.reason)
                     if (outcome.state in setOf("conflict", "rejected")) dao.deleteProjection(operation.operationId)
                     if (outcome.state == "accepted") releaseResolvedPredecessor(operation)
-                    if (outcome.state == "pending") retry = true
+                    if (outcome.state == "pending" || outcome.state == "sending") retry = true
                 }
                 for (operation in operations) {
                     val outcome = outcomes[operation.operationId] ?: continue
@@ -165,10 +210,14 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
         for (operation in batch) {
             queuedStatusCursor = operation.sequenceNo
             val outcome = try {
-                withContext(Dispatchers.IO) { readStatus(identity, operation.operationId) }
+                withContext(Dispatchers.IO) { readStatus(identity, operation) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { continue }
             if (outcome.state == "queued") {
+                if (operation.reason == "receipt_unknown" && outcome.reason == null) {
+                    dao.setOperationState(operation.operationId, "queued", null)
+                    changed = true
+                }
                 if (outcome.reason == "permission_denied" &&
                     dao.permissionStop(operation.installationId, operation.serverUrl, "installation", "*") == null) {
                     database.withTransaction { stopPermissionScope(operation, installationWide = true) }
@@ -181,7 +230,9 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
                 if (outcome.state in setOf("conflict", "rejected")) dao.deleteProjection(operation.operationId)
                 if (outcome.state == "rejected") blockDependents(operation.operationId)
                 if (outcome.state == "accepted") releaseResolvedPredecessor(operation)
-                if (outcome.reason == "permission_denied") stopPermissionScope(operation, outcome.stopInstallation)
+                if (outcome.state == "rejected" && outcome.reason == "permission_denied") {
+                    stopPermissionScope(operation, outcome.stopInstallation)
+                }
             }
             changed = true
         }
@@ -237,7 +288,8 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
         dao.pausePermissionScope(operation.installationId, operation.serverUrl, scopeKind, scopeId, operation.operationId)
     }
 
-    private fun readStatus(identity: InstallationIdentity, operationId: String): DeliveryOutcome {
+    private fun readStatus(identity: InstallationIdentity, operation: OutgoingOperation): DeliveryOutcome {
+        val operationId = operation.operationId
         val connection = (URL("${identity.serverUrl}/api/operations/$operationId").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
@@ -245,6 +297,9 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
             setRequestProperty("Authorization", "Bearer ${identity.secret}")
         }
         try {
+            if (operation.reason == "receipt_unknown" && connection.responseCode == 404) {
+                return DeliveryOutcome("paused", "permission_denied")
+            }
             if (connection.responseCode == 403) {
                 // The receipt remains queued; losing read access is not a server rejection of its ID.
                 return DeliveryOutcome("queued", "permission_denied", stopInstallation = installationRevoked(identity))
@@ -281,9 +336,7 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
 
     private fun sendBatch(identity: InstallationIdentity, operations: List<OutgoingOperation>): Map<String, DeliveryOutcome> {
         val path = operations.first().path + "/batch"
-        val request = JsonObject().apply {
-            add("operations", JsonArray().also { array -> operations.forEach { array.add(JsonParser.parseString(it.body)) } })
-        }
+        val request = intakeBatchBody(operations)
         val connection = (URL(identity.serverUrl + path).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -293,7 +346,7 @@ internal class LocalOperationDelivery(private val database: LocalStateDatabase) 
             setRequestProperty("Content-Type", "application/json")
         }
         try {
-            connection.outputStream.use { it.write(request.toString().toByteArray(Charsets.UTF_8)) }
+            connection.outputStream.use { it.write(request.toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
             if (code == 429 || code >= 500 || code == 401) return emptyMap()
             if (code == 403) return operations.mapIndexed { index, operation ->

@@ -147,6 +147,36 @@ class LocalStateDatabaseTest {
         }
     }
 
+    @Test fun downgradeCoversDependentEditsAndStillPollsUnknownReceipts() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, LocalStateDatabase::class.java).build()
+        try {
+            val dao = database.localState()
+            fun operation(id: String, contest: String, state: String) = OutgoingOperation(
+                operationId = id, installationId = "phone", serverUrl = "http://current",
+                contestId = contest, badgeSheetId = null, targetKind = "team", targetId = "team",
+                kind = "registration.edit", path = "/api/contests/$contest/operations", body = "{}", state = state)
+            dao.insertOperation(operation("first", "a", "queued"))
+            dao.insertOperation(operation("dependent", "a", "pending"))
+            dao.insertDependency(OperationDependency("dependent", "first"))
+            dao.insertOperation(operation("uncertain", "a", "sending"))
+            dao.insertOperation(operation("other", "b", "pending"))
+            val reduced = InstallationAccessStatus("1234", revoked = false,
+                contests = listOf(AccessContest("a", "A", setOf("hall_admission")), AccessContest("b", "B")),
+                contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+            database.withTransaction { dao.pauseUnauthorizedOperations("phone", reduced) }
+            assertEquals(listOf("first", "uncertain"),
+                dao.queuedOperationsAfter("phone", "http://current", 0, 5).map { it.operationId })
+            dao.setOperationState("first", "accepted", null)
+            assertEquals("paused", dao.operation("dependent")?.state)
+            assertEquals(listOf("other"), dao.pendingOperations("phone", 10).map { it.operationId })
+            assertEquals(listOf("other"),
+                dao.uploadCandidates("phone", "http://current").filter(reduced::canRetry).map { it.operationId })
+        } finally {
+            database.close()
+        }
+    }
+
     @Test fun explicitRetryRecoversOnlyThisInstallationsMissingIntakeRoute() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "intake-retry-${UUID.randomUUID()}.db"

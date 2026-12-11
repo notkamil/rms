@@ -174,7 +174,7 @@ internal fun OperationStateLine(operation: OutgoingOperation, team: Team?) {
 @Composable
 internal fun OperationDetailScreen(operation: OutgoingOperation, contestId: String,
     teamNumber: String, serverTeam: Team?, localState: LocalStateRepository,
-    displayOffsetMinutes: Int, onBack: () -> Unit, onRecover: () -> Unit, onResolve: () -> Unit) {
+    displayOffsetMinutes: Int, onBack: () -> Unit, onRecover: (() -> Unit)?, onResolve: () -> Unit) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -198,7 +198,7 @@ internal fun OperationDetailScreen(operation: OutgoingOperation, contestId: Stri
         operation.reason?.takeUnless { operation.state == "resolved" }?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
         }
-        if (rejectedRecoveryData(operation) != null) {
+        if (onRecover != null && rejectedRecoveryData(operation) != null) {
             Button(onClick = onRecover) { Text(stringResource(R.string.recovery_open)) }
         }
         if (operation.state == "conflict") {

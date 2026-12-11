@@ -80,6 +80,7 @@ internal fun conflictResolutionBody(
     addProperty("operation_id", operationId)
     addProperty("installation_id", installationId)
     addProperty("expected_current_version", conflict.current.version)
+    addProperty("occurred_at_ms", System.currentTimeMillis())
     // The server ignores this local link. It lets the device release dependent
     // operations only after this resolution has itself been accepted.
     addProperty("conflicted_operation_id", conflict.operationId)

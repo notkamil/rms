@@ -17,7 +17,11 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal data class InstallationIdentity(val id: String, val displayName: String, val serverUrl: String, val secret: String)
-internal data class AccessContest(val id: String, val name: String)
+internal data class AccessContest(val id: String, val name: String, val permissions: Set<String>? = null) {
+    // Existing cache rows and legacy servers omit permissions.
+    val canRegister: Boolean get() = permissions?.contains("registration") ?: true
+    val canAdmit: Boolean get() = permissions?.contains("hall_admission") == true
+}
 internal data class AccessRequest(val name: String, val state: String)
 internal data class InstallationAccessStatus(
     val publicCode: String,
@@ -29,6 +33,16 @@ internal data class InstallationAccessStatus(
     val badgeSheetId: String?,
     val badgeRequests: List<AccessRequest>,
 )
+
+internal fun InstallationAccessStatus.canRegister(contestId: String?): Boolean =
+    !revoked && contests.any { it.id == contestId && it.canRegister }
+
+internal fun InstallationAccessStatus.canRetry(operation: OutgoingOperation): Boolean =
+    !revoked && when (operation.targetKind) {
+        "team" -> canRegister(operation.contestId)
+        "badge" -> badgeSheetId != null && badgeSheetId == operation.badgeSheetId
+        else -> false
+    }
 
 internal fun normalizeServerUrl(raw: String): String {
     require(raw.length <= 2048)
@@ -108,7 +122,15 @@ internal class InstallationAccessClient(private val serverUrl: String, private v
             publicCode = root.get("public_code").asString,
             displayOffsetMinutes = root.get("display_offset_minutes")?.asInt,
             revoked = root.get("revoked").asBoolean,
-            contests = root.getAsJsonArray("contests").map { AccessContest(it.asJsonObject.get("id").asString, it.asJsonObject.get("name").asString) },
+            contests = root.getAsJsonArray("contests").map { item ->
+                val contest = item.asJsonObject
+                val permissions = contest.get("permissions")?.let { values ->
+                    if (values.isJsonArray) values.asJsonArray.mapNotNull {
+                        if (it.isJsonPrimitive && it.asJsonPrimitive.isString) it.asString else null
+                    }.toSet() else emptySet()
+                }
+                AccessContest(contest.get("id").asString, contest.get("name").asString, permissions)
+            },
             contestRequests = root.getAsJsonArray("contest_requests").map { AccessRequest(it.asJsonObject.get("resource_name").asString, it.asJsonObject.get("state").asString) },
             badgeRole = root.getAsJsonArray("badges").firstOrNull()?.asJsonObject?.get("role")?.asString,
             badgeSheetId = root.getAsJsonArray("badges").firstOrNull()?.asJsonObject?.get("id")?.asString,

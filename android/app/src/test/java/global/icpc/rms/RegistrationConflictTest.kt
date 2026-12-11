@@ -42,8 +42,10 @@ class RegistrationConflictTest {
                 ConflictSlotFieldKey(1, ConflictSlotField.AbsenceReason) to ConflictChoice.Phone), emptyMap())
         assertEquals("Phone note", chosen.freeComment)
         assertEquals(setOf("shirt", "bag"), chosen.receivedMaterials)
+        val started = System.currentTimeMillis()
         val body = JsonParser.parseString(conflictResolutionBody(conflict, "new-op", "phone", chosen)).asJsonObject
         assertEquals("new-op", body.get("operation_id").asString)
+        assertEquals(true, body.get("occurred_at_ms")?.asLong?.let { it in started..System.currentTimeMillis() })
         assertEquals("original-op", body.get("conflicted_operation_id").asString)
         assertEquals(3L, body.get("expected_current_version").asLong)
         val snapshot = body.getAsJsonObject("chosen_snapshot")

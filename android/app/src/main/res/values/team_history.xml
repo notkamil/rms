@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="team_state_registered">Registration confirmed</string>
+    <string name="team_state_unregistered">No confirmed registration</string>
+    <string name="team_state_disabled">Hall admission disabled</string>
+    <string name="team_state_not_admitted">Not admitted</string>
+    <string name="team_state_admitted">Admitted by %1$s · %2$s</string>
+    <string name="team_state_not_disqualified">No active disqualification</string>
+    <string name="team_state_disqualified">Disqualified · %s</string>
+    <string name="team_state_missing">Sync to load admission, disqualification and history.</string>
+    <string name="team_history_count">Operations history (%d)</string>
+    <string name="team_history_legacy">Earlier audit</string>
+    <string name="team_history_migration">Initial transfer</string>
+    <string name="team_history_service">Service</string>
+    <string name="team_history_exception">Exception</string>
+    <string name="team_history_action">Action</string>
+    <string name="team_history_received">Received %s</string>
+    <string name="team_history_device_time">Device time</string>
+    <string name="team_history_server_time">Server time</string>
+    <string name="team_history_transfer_time">Transfer time</string>
+    <string name="team_history_pair">%1$s · %2$s</string>
+</resources>
