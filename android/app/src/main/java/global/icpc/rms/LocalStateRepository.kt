@@ -67,7 +67,11 @@ internal class LocalStateRepository(context: Context, private val installationSt
             val access = cachedAccess(identity.id) ?: return@withTransaction emptyList()
             val permitted = dao.uploadCandidates(identity.id, identity.serverUrl).filter(access::canRetry)
             if (permitted.isNotEmpty()) {
-                dao.clearPermissionStops(identity.id, identity.serverUrl)
+                dao.clearPermissionStop(identity.id, identity.serverUrl, "installation", "*")
+                for (item in permitted.distinctBy { it.permissionScope to (it.contestId ?: it.badgeSheetId) }) {
+                    dao.clearPermissionStop(identity.id, identity.serverUrl, item.permissionScope,
+                        item.contestId ?: requireNotNull(item.badgeSheetId))
+                }
                 // uploadCandidates restricts rejected items to legacy intake route 404s.
                 for (item in permitted) {
                     if (item.state == "paused" || item.state == "rejected") {
@@ -113,12 +117,17 @@ internal class LocalStateRepository(context: Context, private val installationSt
     suspend fun cachedAccess(installationId: String): InstallationAccessStatus? =
         dao.access(installationId)?.let { gson.fromJson(it.json, InstallationAccessStatus::class.java) }
 
-    suspend fun saveAccess(installationId: String, status: InstallationAccessStatus) {
-        database.withTransaction {
+    suspend fun saveAccess(identity: InstallationIdentity, status: InstallationAccessStatus) {
+        val installationId = identity.id
+        val resumed = database.withTransaction {
             val prior = cachedAccess(installationId)
             dao.saveAccess(CachedAccess(installationId, gson.toJson(status), System.currentTimeMillis()))
-            if (prior == status) return@withTransaction
-            dao.pauseUnauthorizedOperations(installationId, status)
+            if (prior != status) dao.pauseUnauthorizedOperations(installationId, status)
+            dao.resumeGrantedAdmissions(identity, status)
+        }
+        if (resumed > 0) {
+            runCatching { LocalOperationDelivery.schedule(appContext) }
+            scope.launch { sender.drain(identity) }
         }
     }
 
@@ -130,11 +139,38 @@ internal class LocalStateRepository(context: Context, private val installationSt
 
     suspend fun cachedContest(installationId: String, contestId: String): LocalContestView? {
         val cached = dao.contest(installationId, contestId) ?: return null
-        return LocalContestView(overlayContest(installationId, parseContestSnapshot(cached.json)), cached.fetchedAt)
+        val directory = dao.applyReceipts(installationId, parseContestSnapshot(cached.json))
+        return LocalContestView(overlayContest(installationId, directory), cached.fetchedAt)
     }
 
     suspend fun cachedServerContest(installationId: String, contestId: String): ContestSnapshot? =
-        dao.contest(installationId, contestId)?.json?.let(::parseContestSnapshot)
+        dao.contest(installationId, contestId)?.json?.let { dao.applyReceipts(installationId, parseContestSnapshot(it)) }
+
+    suspend fun admit(identity: InstallationIdentity, card: AdmissionCard, request: OutgoingOperation,
+        offline: Boolean): DeliveryOutcome {
+        val command = database.prepareAdmission(identity, card, request, offline)
+            ?: return DeliveryOutcome("rejected",
+                if (cachedAccess(identity.id)?.canRetry(request) != true ||
+                    dao.permissionStop(identity.id, identity.serverUrl, ADMISSION, card.contestId) != null)
+                    "hall_admission_permission_required" else "stale_team_state")
+        if (offline) {
+            runCatching { LocalOperationDelivery.schedule(appContext) }
+            scope.launch { sender.drain(identity) }
+            return DeliveryOutcome("queued_local")
+        }
+        val outcome = withContext(Dispatchers.IO) { sendAdmission(identity, command) }
+        if (outcome.state != "pending") database.withTransaction {
+            // A later offline confirmation may have promoted this ID during navigation.
+            if (dao.operation(command.operationId)?.state == AWAITING_REPLY) {
+                dao.setOperationState(command.operationId, outcome.state, outcome.reason)
+                dao.recordAdmissionReceipt(identity, command, outcome)
+                if (outcome.reason == "hall_admission_permission_required" || outcome.reason == "permission_denied") {
+                    sender.stopPermissionScope(command, installationWide = false)
+                }
+            }
+        }
+        return outcome
+    }
 
     /** Advance the cursor only after the matching snapshot has been durably cached. */
     suspend fun pollContestChanges(identity: InstallationIdentity, contestId: String): Boolean = contestCacheMutex.withLock {
@@ -200,7 +236,7 @@ internal class LocalStateRepository(context: Context, private val installationSt
             dao.contest(installationId, config.contestId)?.json?.let(::parseContestSnapshot)
                 ?: error("No cached teams for this contest")
         }
-        overlayContest(installationId, base)
+        overlayContest(installationId, dao.applyReceipts(installationId, base))
     }
 
     private suspend fun overlayContest(installationId: String, base: ContestSnapshot): ContestSnapshot {
@@ -387,7 +423,7 @@ internal class LocalStateRepository(context: Context, private val installationSt
                     "This item has an unresolved change"
                 }
             }
-            val scopeKind = if (operation.contestId != null) "contest" else "badges"
+            val scopeKind = operation.permissionScope
             val scopeId = operation.contestId ?: requireNotNull(operation.badgeSheetId)
             val stopped = dao.permissionStop(operation.installationId, operation.serverUrl, scopeKind, scopeId) != null
             dao.insertOperation(if (stopped) operation.copy(state = "paused", reason = "permission_denied") else operation)

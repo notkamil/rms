@@ -34,6 +34,7 @@ internal data class TeamState(
     val history: List<TeamHistoryEntry>,
     val registrationId: String?,
     val registrationVersion: Long?,
+    val hasViolation: Boolean = false,
 )
 
 internal data class TeamHistoryEntry(
@@ -68,6 +69,7 @@ private fun parseTeamState(json: JsonObject): TeamState {
     )
     fun current(key: String) = json.get(key)?.takeUnless { it.isJsonNull }?.let { event(it.asJsonObject) }
     return TeamState(
+        hasViolation = json.get("has_violation")?.asBoolean == true,
         registrationId = json.optionalString("registration_id"),
         registrationVersion = json.get("registration_version")?.takeUnless { it.isJsonNull }?.asLong,
         lastSequence = json.get("last_sequence").asLong,

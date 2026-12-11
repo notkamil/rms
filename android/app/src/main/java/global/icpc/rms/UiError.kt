@@ -15,7 +15,10 @@ internal fun operationReasonLabel(context: Context, code: String?): String {
         "invalid_slot", "duplicate_slot_change", "empty_slot_change", "invalid_absence_fields",
         "absence_reason_required", "invalid_replacement_fields" -> R.string.reason_invalid_participant
         "operation_id_reused" -> R.string.reason_operation_reused
-        "permission_denied" -> R.string.reason_permission_denied
+        "permission_denied", "hall_admission_permission_required" -> R.string.reason_permission_denied
+        "team_disqualified" -> R.string.admission_banned
+        "hall_admission_disabled" -> R.string.team_state_disabled
+        "confirm_unregistered_required", "confirm_repeat_required", "stale_team_state" -> R.string.admission_review
         "invalid_materials_command", "invalid_comment_command" -> R.string.reason_invalid_request
         else -> return context.getString(R.string.reason_unknown_response, code ?: "?")
     }

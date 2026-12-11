@@ -18,7 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun TeamStateCard(team: Team, enabled: Boolean, offset: Int) {
+internal fun TeamStateCard(team: Team, enabled: Boolean, offset: Int, forAdmission: Boolean = false) {
     val state = team.state
     if (state == null) {
         Text(stringResource(R.string.team_state_missing))
@@ -32,15 +32,19 @@ internal fun TeamStateCard(team: Team, enabled: Boolean, offset: Int) {
             Text(stringResource(R.string.team_state_disqualified, ban.reason.orEmpty()),
                 style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
         }
+        if (state.hasViolation) Text(stringResource(R.string.admission_violation), color = MaterialTheme.colorScheme.error)
+        val warning = MaterialTheme.colorScheme.error
+        val normal = MaterialTheme.colorScheme.onSurface
         Text(stringResource(if (state.registrationId == null) R.string.team_state_unregistered
-            else R.string.team_state_registered))
+            else R.string.team_state_registered),
+            color = if (forAdmission && state.registrationId == null) warning else normal)
         val admission = state.latestAdmission
         Text(when {
             admission != null -> stringResource(R.string.team_state_admitted, admission.actorName,
                 displayTime(admission.occurredAtMs, offset))
             enabled -> stringResource(R.string.team_state_not_admitted)
             else -> stringResource(R.string.team_state_disabled)
-        })
+        }, color = if (forAdmission && admission != null) warning else normal)
         if (ban == null) Text(stringResource(R.string.team_state_not_disqualified))
         TextButton(onClick = { expanded = !expanded }, enabled = state.history.isNotEmpty()) {
             Text(stringResource(R.string.team_history_count, state.history.size))

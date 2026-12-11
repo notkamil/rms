@@ -40,6 +40,7 @@ internal fun InstallationAccessStatus.canRegister(contestId: String?): Boolean =
 internal fun InstallationAccessStatus.canRetry(operation: OutgoingOperation): Boolean =
     !revoked && when (operation.targetKind) {
         "team" -> canRegister(operation.contestId)
+        ADMISSION -> contests.any { it.id == operation.contestId && it.canAdmit }
         "badge" -> badgeSheetId != null && badgeSheetId == operation.badgeSheetId
         else -> false
     }

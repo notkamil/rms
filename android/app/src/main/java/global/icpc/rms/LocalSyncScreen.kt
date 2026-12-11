@@ -34,13 +34,13 @@ import kotlinx.coroutines.launch
 internal enum class SyncStateFilter { All, OnDevice, Queued, Accepted, Problems }
 
 internal fun List<OutgoingOperation>.forContest(contestId: String, filter: SyncStateFilter): List<OutgoingOperation> =
-    asSequence().filter { it.contestId == contestId && it.targetKind == "team" }
+    asSequence().filter { it.contestId == contestId && it.targetKind in setOf("team", ADMISSION) }
         .filter { operation -> when (filter) {
             SyncStateFilter.All -> true
-            SyncStateFilter.OnDevice -> operation.state in setOf("pending", "sending", "paused")
+            SyncStateFilter.OnDevice -> operation.state in setOf("pending", "sending", "paused", AWAITING_REPLY)
             SyncStateFilter.Queued -> operation.state == "queued"
             SyncStateFilter.Accepted -> operation.state == "accepted"
-            SyncStateFilter.Problems -> operation.state in setOf("conflict", "rejected", "blocked", "paused")
+            SyncStateFilter.Problems -> operation.state in setOf("conflict", "rejected", "blocked", "paused", AWAITING_REPLY)
         } }
         .sortedByDescending(OutgoingOperation::sequenceNo)
         .toList()
