@@ -49,6 +49,7 @@ internal data class TeamHistoryEntry(
     val timeSource: String,
     val reason: String?,
     val outcome: String?,
+    val conflictId: String? = null,
 )
 
 private fun JsonObject.optionalString(key: String) = get(key)?.takeUnless { it.isJsonNull }?.asString
@@ -66,6 +67,7 @@ private fun parseTeamState(json: JsonObject): TeamState {
         timeSource = item.requiredString("time_source"),
         reason = item.optionalString("reason"),
         outcome = item.optionalString("outcome"),
+        conflictId = item.optionalString("conflict_id"),
     )
     fun current(key: String) = json.get(key)?.takeUnless { it.isJsonNull }?.let { event(it.asJsonObject) }
     return TeamState(

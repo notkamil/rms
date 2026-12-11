@@ -258,4 +258,81 @@ async fn team_history_is_scoped_ordered_and_deduplicates_the_registration_audit(
         h.iter()
             .any(|e| e["kind"] == "sheets.delivery" && e["outcome"] == "delivered")
     );
+
+    // A newly approved hall-only phone has no local outbox or private receipt
+    // for the registrar's operation. It must discover the conflict from history.
+    let hall: Uuid = sqlx::query_scalar(
+        "UPDATE contest_access_grants SET permissions=ARRAY['hall_admission'], revoked_at=NULL, revoked_by=NULL
+         WHERE contest_id=$1 AND installation_id=(SELECT id FROM registrar_installations WHERE public_code='2222')
+         RETURNING installation_id",
+    )
+    .bind(contest)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hall_token = format!("Bearer {}", "2".repeat(64));
+    let fresh = request(&app, &phone, &hall_token, None, StatusCode::OK).await;
+    let history = fresh["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["team_id"] == new.to_string())
+        .unwrap()["history"]
+        .as_array()
+        .unwrap();
+    let entry = history
+        .iter()
+        .find(|e| e["id"] == stale["operation_id"])
+        .unwrap();
+    let id = entry["conflict_id"]
+        .as_str()
+        .expect("discoverable conflict");
+    assert_eq!(entry["outcome"], "conflict");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.get("conflict_id").is_some())
+            .count(),
+        1
+    );
+    for field in [
+        "request_payload",
+        "before_state",
+        "after_state",
+        "proposed_snapshot",
+    ] {
+        assert!(entry.get(field).is_none());
+    }
+    let path = format!("/api/contests/{contest}/conflicts/{id}");
+    let detail = request(&app, &path, &hall_token, None, StatusCode::OK).await;
+    assert_eq!(detail["operation_id"], stale["operation_id"]);
+    assert_eq!(detail["team_id"], new.to_string());
+    assert_eq!(detail["author"]["id"], device.to_string());
+    assert_eq!(detail["base_snapshot"]["version"], 1);
+    assert_eq!(detail["current_snapshot"]["free_comment"], "Delayed edit");
+    assert_eq!(detail["proposed_snapshot"]["free_comment"], "Conflict");
+    request(
+        &app,
+        &format!("/api/contests/{other}/conflicts/{id}"),
+        &hall_token,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let denied = request(
+        &app,
+        &format!("{path}/resolve"),
+        &hall_token,
+        Some(
+            &json!({"operation_id":Uuid::new_v4(), "installation_id":hall,
+            "expected_current_version":2, "chosen_snapshot":detail["current_snapshot"]}),
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(denied["reason"], "permission_denied");
+    assert_eq!(
+        request(&app, &path, &hall_token, None, StatusCode::OK).await,
+        detail
+    );
 }

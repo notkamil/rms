@@ -1,9 +1,12 @@
 package global.icpc.rms
 
 import com.google.gson.JsonParser
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class RegistrationConflictTest {
@@ -18,6 +21,30 @@ class RegistrationConflictTest {
         "current_accepted_at":"2026-11-29T11:17:22.627Z","resolved_at":null,
         "source_context":{"team_name":"Semicolon Squad","university":"Eastgate Institute","slots":["Ada","Bob",null]}
     }""".trimIndent()
+
+    @Test fun nullableServerAuthorDoesNotHideOtherRegistrarsConflict() {
+        val json = conflictJson.replace("""{"kind":"installation","id":"other","name":"Bob#5678"}""", "null")
+        val detail = parseRegistrationConflict(json)
+        assertEquals("", detail.currentAuthor)
+        assertEquals("Alice#1234", detail.author)
+    }
+
+    @Test fun conflictReadDoesNotDisplayAnotherContestsResponse() {
+        ServerSocket(0).use { server ->
+            val worker = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    socket.getInputStream().bufferedReader().lineSequence().takeWhile { it.isNotEmpty() }.toList()
+                    socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: ${conflictJson.length}\r\n" +
+                        "Connection: close\r\n\r\n" + conflictJson).toByteArray())
+                }
+            }
+            val phone = InstallationIdentity("new", "Door", "http://127.0.0.1:${server.localPort}", "hall-token")
+            assertThrows(IllegalArgumentException::class.java) {
+                RegistrationConflictClient(phone).load("contest-2", "conflict-1")
+            }
+            worker.join(5000)
+        }
+    }
 
     @Test fun parsesCompleteSnapshotsAndRequiresExplicitConflictingChoices() {
         val conflict = parseRegistrationConflict(conflictJson)

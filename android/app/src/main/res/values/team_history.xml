@@ -19,4 +19,10 @@
     <string name="team_history_server_time">Server time</string>
     <string name="team_history_transfer_time">Transfer time</string>
     <string name="team_history_pair">%1$s · %2$s</string>
+    <string name="team_history_view_conflict">View conflict</string>
+    <string name="team_history_loading_conflict">Loading registration details…</string>
+    <string name="team_history_conflict_failed">Could not load this conflict. Check the connection and try again.</string>
+    <string name="team_history_proposed">Proposed by %s</string>
+    <string name="team_history_conflict_version">Version %1$d · Source revision %2$d</string>
+    <string name="team_history_resolved">Resolved %s</string>
 </resources>

@@ -11,6 +11,19 @@ import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicReference
 
 class TeamDirectoryTest {
+    @Test fun anotherRegistrarsConflictIsDiscoverableByItsOwnIdWithoutAnyLocalOperation() {
+        val event = """{"id":"another-phone-operation","source":"service","kind":"comment.update",
+            "actor_name":"Registrar","occurred_at_ms":10,"received_at_ms":20,"time_source":"server",
+            "outcome":"conflict","conflict_id":"conflict-id"}"""
+        val cached = sample.replaceFirst("\"id\": \"team-007\",",
+            """"id":"team-007","team_state":{"last_sequence":3,"history":[$event]},""")
+        val team = parseContestSnapshot(cached).findByNumber("007")!!
+        assertNull(team.localOperationId)
+        val entry = team.state!!.history.single()
+        assertEquals("another-phone-operation", entry.id)
+        assertEquals("conflict-id", entry.conflictId)
+    }
+
     @Test
     fun disqualificationSuppressesAnUnconfirmedDraftButKeepsAnAcceptedRegistrationEditable() {
         val ban = TeamHistoryEntry("ban", 2, "disqualification.applied", null, "action", "Admin",

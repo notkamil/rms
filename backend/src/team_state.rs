@@ -42,6 +42,8 @@ pub struct HistoryEntry {
     pub late: bool,
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     before_state: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after_state: Option<Value>,

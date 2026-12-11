@@ -347,7 +347,9 @@ internal fun TeamSearchScreen(
                                 Text(stringResource(R.string.contestant_slot, index + 1, slot ?: stringResource(R.string.empty_value)))
                             }
                         }
-                        if (!config.devRoute) TeamStateCard(team, snapshot!!.hallAdmissionEnabled, displayOffsetMinutes)
+                        if (!config.devRoute) TeamStateCard(team, snapshot!!.hallAdmissionEnabled, displayOffsetMinutes) { conflictId ->
+                            RegistrationConflictClient(config.backendUrl, config.token).load(config.contestId, conflictId)
+                        }
                     }
                 }
                 if (config.devRoute) {

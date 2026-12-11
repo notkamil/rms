@@ -106,7 +106,9 @@ internal fun AdmissionScreen(identity: InstallationIdentity, grant: AccessContes
                     Text(stringResource(R.string.admission_pending, identity.displayName, displayTime(it.createdAt, offset)),
                         color = MaterialTheme.colorScheme.error)
                 }
-                TeamStateCard(team, true, offset, forAdmission = true)
+                TeamStateCard(team, true, offset, forAdmission = true) { conflictId ->
+                    RegistrationConflictClient(identity).load(grant.id, conflictId)
+                }
                 if (team.organizerComment.isNotBlank()) Text(stringResource(R.string.organizer_comment, team.organizerComment))
                 if (card.unregistered) team.slots.forEachIndexed { index, slot ->
                     Text(stringResource(R.string.contestant_slot, index + 1, slot ?: stringResource(R.string.empty_value)))
