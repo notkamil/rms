@@ -202,6 +202,11 @@ internal fun TeamSearchScreen(
     val registrationTeam = registrationTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
     val lateMaterialsTeam = lateMaterialsTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
     val shortCommentTeam = shortCommentTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
+    LaunchedEffect(registrationTeam?.registrationBan, lateMaterialsTeam?.registrationBan, shortCommentTeam?.registrationBan) {
+        if (registrationTeam?.registrationBan != null) registrationTeamId = null
+        if (lateMaterialsTeam?.registrationBan != null) lateMaterialsTeamId = null
+        if (shortCommentTeam?.registrationBan != null) shortCommentTeamId = null
+    }
     androidx.activity.compose.BackHandler(
         enabled = (directoryMode || keyboardVisible || searchedNumber != null) &&
             registrationTeam == null && lateMaterialsTeam == null && shortCommentTeam == null,
@@ -393,7 +398,8 @@ internal fun TeamSearchScreen(
                           if (visibleTeam != null) {
                               TeamActionIconButton(R.drawable.ic_checkin_group_add, R.string.begin_registration,
                                   Modifier.weight(1f).testTag("begin-team-registration"),
-                                  filled = true, enabled = canRegister && visibleTeam.localOperationId == null, onClick = {
+                                  filled = true, enabled = canRegister && visibleTeam.registrationBan == null &&
+                                      visibleTeam.localOperationId == null, onClick = {
                                   registrationMessage = null
                                   registrationEditing = false
                                   registrationTeamId = visibleTeam.id

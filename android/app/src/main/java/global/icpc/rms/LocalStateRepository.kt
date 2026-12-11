@@ -371,6 +371,13 @@ internal class LocalStateRepository(context: Context, private val installationSt
             }
             if (operation.targetKind == "team") {
                 requireRegistration(operation.installationId, requireNotNull(operation.contestId))
+                val current = cachedServerContest(operation.installationId, operation.contestId)
+                    ?.teams?.firstOrNull { it.id == operation.targetId }
+                val ban = current?.registrationBan
+                    ?: if (current == null) gson.fromJson(beforeJson, Team::class.java)?.registrationBan else null
+                check(ban == null) {
+                    appContext.getString(R.string.team_state_disqualified, ban?.reason.orEmpty())
+                }
             }
             val priorProjection = dao.projection(operation.installationId, operation.targetKind, operation.targetId)
             val prior = priorProjection?.let { dao.operation(it.operationId) }

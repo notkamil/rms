@@ -104,6 +104,7 @@ internal data class ContestSnapshot(
 internal fun ContestSnapshot.withRegistrationDrafts(drafts: Map<String, Team>, canRegister: Boolean): ContestSnapshot {
     if (!canRegister || drafts.isEmpty()) return this
     return copy(teams = teams.map { remote ->
+        if (remote.registrationBan != null) return@map remote
         val draft = drafts[remote.id] ?: return@map remote
         remote.copy(
             registrationVersion = draft.registrationVersion,
@@ -124,8 +125,12 @@ internal data class TeamCounts(val total: Int, val registered: Int) {
     val remaining: Int get() = total - registered
 }
 
+internal val Team.registrationBan: TeamHistoryEntry?
+    get() = if (registrationId == null) state?.activeDisqualification else null
+
 internal fun Team.isLocallyRegistered(): Boolean = registrationId != null ||
-    (localOperationId != null && localOperationState in setOf("pending", "sending", "queued", "accepted", "paused"))
+    (registrationBan == null && localOperationId != null &&
+        localOperationState in setOf("pending", "sending", "queued", "accepted", "paused"))
 
 internal enum class TeamDeliveryLevel { OnDevice, OnServer, InSheets }
 

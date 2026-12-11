@@ -30,6 +30,26 @@ class TeamSearchScreenTest {
     @get:Rule val composeRule = createComposeRule()
 
     @Test
+    fun disqualificationClosesNewRegistrationAndShowsReason() {
+        val team = Team("t", "007", "University", "Lights", "", listOf("Ada", null, null))
+        val ban = TeamHistoryEntry("ban", 1, "disqualification.applied", null, "action", "Admin",
+            10, 11, "server", "Eligibility", null)
+        val original = ContestSnapshot("contest", "Round", listOf(team))
+        val banned = original.copy(teams = listOf(team.copy(state = TeamState(1, null, ban, listOf(ban), null, null))))
+        val refresh = mutableStateOf(0)
+        composeRule.setContent {
+            TeamSearchScreen(config = DevContestConfig("http://localhost", "contest", "Round", "token", true, false),
+                initialTeamNumber = "007", initialSnapshot = original, loadSnapshot = { original },
+                cachedSnapshot = { LocalContestView(banned, 1) }, refreshTick = refresh.value,
+                confirmRegistration = { _, _, _, _ -> error("must not submit") })
+        }
+        composeRule.onNodeWithTag("begin-team-registration").performClick()
+        composeRule.runOnIdle { refresh.value++ }
+        composeRule.onNodeWithText("Disqualified · Eligibility").assertExists()
+        composeRule.onNodeWithTag("begin-team-registration").assertIsNotEnabled()
+    }
+
+    @Test
     fun reducingPermissionsClosesAnOpenEditAndKeepsTeamDetails() {
         val writable = mutableStateOf(true)
         val team = Team("t", "007", "University", "Lights", "", listOf("Ada", null, null),

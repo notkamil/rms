@@ -12,6 +12,22 @@ import java.util.concurrent.atomic.AtomicReference
 
 class TeamDirectoryTest {
     @Test
+    fun disqualificationSuppressesAnUnconfirmedDraftButKeepsAnAcceptedRegistrationEditable() {
+        val ban = TeamHistoryEntry("ban", 2, "disqualification.applied", null, "action", "Admin",
+            10, 11, "server", "Eligibility", null)
+        val team = parseContestSnapshot(sample).findByNumber("007")!!.copy(
+            state = TeamState(2, null, ban, listOf(ban), null, null))
+        val pending = team.copy(localOperationId = "local", localOperationState = "pending", freeComment = "Edit")
+        fun overlay(remote: Team) = ContestSnapshot("c", "Round", listOf(remote))
+            .withRegistrationDrafts(mapOf(team.id to pending), canRegister = true)
+        assertEquals(0, overlay(team).counts().registered)
+        assertEquals(team, overlay(team).findByNumber("007"))
+        val accepted = team.copy(registrationId = "reg", state = team.state!!.copy(registrationId = "reg"))
+        assertEquals(1, overlay(accepted).counts().registered)
+        assertEquals("Edit", overlay(accepted).findByNumber("007")!!.freeComment)
+    }
+
+    @Test
     fun changePageRequiresContestAndMonotonicCursor() {
         val valid = """{"next_after":12,"has_more":false,"events":[{"contest_id":"contest-a","position":11},{"contest_id":"contest-a","position":12}]}"""
         assertEquals(ContestChangePage(12, false, 2), parseContestChangePage(valid, "contest-a", 10))
