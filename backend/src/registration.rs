@@ -370,6 +370,15 @@ async fn confirm_internal(
             reason: Some("already_registered".into()),
             conflict_id: None,
         }
+    } else if sqlx::query_scalar::<_, bool>(
+        "SELECT disqualification_id IS NOT NULL FROM team_action_state WHERE team_id = $1",
+    )
+    .bind(team_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        result(request.operation_id, "rejected", Some("team_disqualified"))
     } else if request.base_version != 0 {
         let mut conflict = result(
             request.operation_id,

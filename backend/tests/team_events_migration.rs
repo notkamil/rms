@@ -1,65 +1,22 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use icpc_check_in_backend::{
-    admin_auth::{AdminConfig, bootstrap_admin},
-    app_with_config,
-};
+use icpc_check_in_backend::{admin_auth::AdminConfig, app_with_config};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+use sqlx::{Executor, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://admin.example.test";
 
-async fn legacy_database() -> PgPool {
-    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
-    let schema = format!("upgrade_{}", Uuid::new_v4().simple());
-    let pool = PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let settings = format!("SET search_path TO {schema}; SET TIME ZONE 'UTC'");
-            Box::pin(async move { conn.execute(settings.as_str()).await.map(|_| ()) })
-        })
-        .connect(&url)
-        .await
-        .unwrap();
-    let (name, major, schema): (String, i32, String) = sqlx::query_as(
-        "SELECT current_database(), current_setting('server_version_num')::integer / 10000,
-                current_setting('search_path')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(name.ends_with("_test"), "use a disposable *_test database");
-    assert_eq!(
-        major, 17,
-        "migration verification runs against PostgreSQL 17"
-    );
-    pool.execute(format!("CREATE SCHEMA {schema}").as_str())
-        .await
-        .unwrap();
-    let mut legacy = sqlx::migrate!();
-    legacy.migrations = Cow::Owned(
-        legacy
-            .iter()
-            .take_while(|m| m.version < 20261211000001)
-            .cloned()
-            .collect(),
-    );
-    legacy.run(&pool).await.unwrap();
-    bootstrap_admin(&pool, "legacy", "correct horse battery staple")
-        .await
-        .unwrap();
-    pool.execute(include_str!("fixtures/pre_team_events.sql"))
-        .await
-        .unwrap();
-    pool
-}
+#[path = "support/team_fixture.rs"]
+mod team_fixture;
+use team_fixture::legacy_database;
 
 async fn phone(app: &Router, path: &str, body: Option<&Value>, expected: StatusCode) -> Value {
     let request = Request::builder()
@@ -538,6 +495,28 @@ async fn upgrade_preserves_registrations_and_in_flight_work() {
         final_rows[&changed_team]["id"],
         expected[&changed_team]["id"]
     );
+    sqlx::query("UPDATE contests SET hall_admission_enabled=true WHERE id=$1")
+        .bind(contest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let passage = json!({"operation_id":Uuid::new_v4(),"kind":"admission.mark","observed_sequence":2,"occurred_at_ms":123456789});
+    let path = format!("/api/contests/{contest}/teams/{changed_team}/actions");
+    let accepted = phone(&app, &path, Some(&passage), StatusCode::OK).await;
+    assert_eq!(accepted["sequence"], 3);
+    assert_eq!(
+        phone(&app, &path, Some(&passage), StatusCode::OK).await,
+        accepted
+    );
+    let replay = icpc_check_in_backend::team_replay::replay(&mut pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let effective = replay[&(contest, changed_team)]
+        .latest_admission
+        .as_ref()
+        .unwrap();
+    assert_eq!(effective.actor_id, installation);
+    assert_eq!(effective.occurred_at_ms, 123456789);
     assert_replay(&pool, &final_rows).await;
 }
 

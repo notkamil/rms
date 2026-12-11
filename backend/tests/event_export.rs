@@ -313,3 +313,72 @@ async fn blank_or_rearranged_tab_requires_review_before_any_data_can_be_written(
     f.preview(&app, columns, "csrf", StatusCode::BAD_GATEWAY)
         .await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL"]
+async fn checkin_uses_exact_displayed_headers_while_event_headers_must_be_literal() {
+    let f = Fixture::new().await;
+    let (app, sheet) = f.with_sheet(&["Entrance", "STATUS"]);
+    sqlx::query(
+        "UPDATE checkin_bindings SET column_mapping = column_mapping || $2 WHERE contest_id = $1",
+    )
+    .bind(f.contest)
+    .bind(json!({"registration_status":"STATUS "}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    {
+        let mut data = sheet.sheet.lock().unwrap();
+        let headers = &mut data["sheets"][0]["data"][0]["rowData"][0]["values"];
+        headers[0] = json!({"userEnteredValue":{"formulaValue":"=\"No.\""},"formattedValue":"No."});
+        headers[6] = cell("STATUS ");
+        headers[7] =
+            json!({"userEnteredValue":{"formulaValue":"=\"Comment\""},"formattedValue":"Comment"});
+    }
+    let columns = json!({"HALL_ADMITTED":"Entrance"});
+    let legacy = f
+        .preview(&app, columns.clone(), "csrf", StatusCode::OK)
+        .await;
+    assert_eq!(legacy["problems"], json!([]));
+    {
+        let mut data = sheet.sheet.lock().unwrap();
+        let rows = &mut data["sheets"][0]["data"][0]["rowData"];
+        rows[0]["values"][9] = json!({"userEnteredValue":{"formulaValue":"=\"Entrance\""},"formattedValue":"Entrance"});
+        rows[1]["values"][0] = cell("008");
+    }
+    let changed = f.preview(&app, columns, "csrf", StatusCode::OK).await;
+    assert_eq!(
+        changed["problems"],
+        json!([
+            {"code":"invalid_team","target":"007"},
+            {"code":"invalid_header","target":"Entrance"}
+        ])
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL"]
+async fn existing_and_new_event_columns_cannot_intersect_a_merge() {
+    let f = Fixture::new().await;
+    let (app, sheet) = f.with_sheet(&["Entrance"]);
+    let columns = json!({"HALL_ADMITTED":"Entrance","HALL_ADMITTED_AT":"Time"});
+    sheet.sheet.lock().unwrap()["sheets"][0]["merges"] = json!([
+        {"startColumnIndex":7,"endColumnIndex":9,"startRowIndex":1,"endRowIndex":2}
+    ]);
+    let safe = f
+        .preview(&app, columns.clone(), "csrf", StatusCode::OK)
+        .await;
+    assert_eq!(safe["problems"], json!([]));
+    sheet.sheet.lock().unwrap()["sheets"][0]["merges"] = json!([
+        {"startColumnIndex":8,"endColumnIndex":10,"startRowIndex":1,"endRowIndex":2},
+        {"startColumnIndex":10,"endColumnIndex":12,"startRowIndex":0,"endRowIndex":1}
+    ]);
+    let blocked = f.preview(&app, columns, "csrf", StatusCode::OK).await;
+    assert_ne!(blocked["digest"], safe["digest"]);
+    assert_eq!(
+        blocked["problems"],
+        json!([
+            {"code":"merged","target":"J"},{"code":"merged","target":"K"}
+        ])
+    );
+}

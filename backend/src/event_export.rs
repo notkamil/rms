@@ -121,6 +121,17 @@ fn column_label(mut index: usize) -> String {
     }
 }
 
+// Existing CHECK-IN mappings use the displayed header verbatim, including
+// whitespace and formula results. Keep that contract for the team identifier too.
+fn checkin_header(headers: &[grid::Cell], name: &str) -> Option<usize> {
+    let mut matches = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.formatted_value == name);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 // A missing proposed header may be appended. A formula, near match or duplicate
 // is ambiguous and must never be treated as permission to take over a column.
 fn locate(headers: &[grid::Cell], name: &str) -> Result<Option<usize>, ()> {
@@ -153,12 +164,12 @@ fn plan<'a>(binding: &'a Binding, grid: &'a Grid, proposal: &'a Proposal) -> Pre
     for name in sources.into_iter().chain(outputs) {
         if !used.insert(name) {
             report("overlap", name);
-        } else if !matches!(locate(headers, name), Ok(Some(_))) {
+        } else if checkin_header(headers, name).is_none() {
             report("invalid_header", name);
         }
     }
 
-    if let Ok(Some(index)) = locate(headers, &binding.column_mapping.number) {
+    if let Some(index) = checkin_header(headers, &binding.column_mapping.number) {
         let mut numbers = BTreeMap::new();
         for row in grid.rows.iter().skip(1) {
             if let Some(cell) = row.values.get(index) {
@@ -192,7 +203,11 @@ fn plan<'a>(binding: &'a Binding, grid: &'a Grid, proposal: &'a Proposal) -> Pre
             }
             Ok(index) => index,
         };
-        let column = column_label(index.unwrap_or(next));
+        let destination = index.unwrap_or(next);
+        let column = column_label(destination);
+        if grid.is_merged(destination) {
+            report("merged", &column);
+        }
         if let Some(index) = index {
             for (row_no, row) in grid.rows.iter().enumerate().skip(1) {
                 if row.values.get(index).is_some_and(grid::Cell::occupied) {

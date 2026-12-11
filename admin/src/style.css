@@ -281,6 +281,11 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .team-registration-facts p { display: grid; grid-template-columns: minmax(9rem, 12rem) minmax(0, 1fr); gap: 1rem; margin: 0; padding: 0.5rem 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 .team-registration-facts p:last-child { border-bottom: 0; }
 .team-registration-facts span { color: #4a5870; }
+.team-actions { margin-block: 1rem; }
+.team-actions summary { cursor: pointer; margin-block: 0.75rem; font-weight: 600; }
+.team-actions textarea { display: block; min-height: 4rem; width: min(100%, 34rem); box-sizing: border-box; margin-top: 0.35rem; }
+.team-admission-warning { padding: 0.6rem 1rem; background: #fff1cc; border-left: 0.4rem solid #aa6715; border-radius: 0.4rem; color: #623609; font-weight: 600; overflow-wrap: anywhere; }
+.team-admission-warning p { margin: 0.2rem 0; }
 .team-comment { white-space: pre-wrap; font-weight: 400; }
 .team-organizer-comment { overflow-wrap: anywhere; }
 .team-detail > h2 { margin: 1.4rem 0 0.35rem; font-size: 1.15rem; }

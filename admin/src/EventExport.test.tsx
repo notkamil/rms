@@ -82,11 +82,12 @@ test('selected columns, CHECK-IN bindings and visibility are reviewed without ch
 
 test('preview identifies occupied cells, incompatible headers and overlaps with CHECK-IN', async () => {
   overview([{ code: 'occupied', target: 'K2' }, { code: 'invalid_header', target: 'Entrance' },
-    { code: 'overlap', target: 'TRD' }])
+    { code: 'overlap', target: 'TRD' }, { code: 'merged', target: 'L' }])
   const panel = await chooseColumns()
   fireEvent.click(panel.getByRole('button', { name: 'Preview export' }))
   const alert = await panel.findByRole('alert')
   expect(alert.textContent).toMatch(/K2.*occupied/)
   expect(alert.textContent).toMatch(/Entrance.*header/)
   expect(alert.textContent).toMatch(/TRD.*already mapped/)
+  expect(alert.textContent).toMatch(/L.*merged/)
 })

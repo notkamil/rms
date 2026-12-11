@@ -23,7 +23,7 @@ impl EventSheets for GoogleSheets<'_> {
             // Target the immutable tab ID, never the initial import tab or a title.
             let url = format!("https://sheets.googleapis.com/v4/spreadsheets/{id}:getByDataFilter");
             let request = client.post(url).bearer_auth(token)
-                .query(&[("fields", "sheets(properties(sheetId,title,gridProperties(columnCount)),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue))))")])
+                .query(&[("fields", "sheets(properties(sheetId,title,gridProperties(columnCount)),merges,data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue))))")])
                 .json(&json!({"dataFilters":[{"gridRange":{"sheetId":gid}}],"includeGridData":true}));
             let response = sheets_pacing::send(
                 request,
@@ -51,6 +51,18 @@ pub struct Grid {
     pub(super) title: String,
     pub(super) column_count: usize,
     pub(super) rows: Vec<Row>,
+    merges: Vec<Merge>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Merge {
+    #[serde(default)]
+    start_column_index: usize,
+    end_column_index: usize,
+    #[serde(default)]
+    start_row_index: usize,
+    end_row_index: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +92,12 @@ impl Cell {
 }
 
 impl Grid {
+    pub(super) fn is_merged(&self, column: usize) -> bool {
+        self.merges
+            .iter()
+            .any(|range| (range.start_column_index..range.end_column_index).contains(&column))
+    }
+
     pub fn from_response(mut response: Value, gid: i64) -> Result<Self, String> {
         let Some([sheet]) = response["sheets"].as_array_mut().map(Vec::as_mut_slice) else {
             return Err("Missing or ambiguous CHECK-IN sheet".into());
@@ -95,6 +113,12 @@ impl Grid {
         let column_count = props["gridProperties"]["columnCount"]
             .as_u64()
             .ok_or("Missing grid width")? as usize;
+        let merges = match sheet.get_mut("merges") {
+            Some(ranges) => {
+                serde_json::from_value(ranges.take()).map_err(|_| "Invalid merged ranges")?
+            }
+            None => Vec::new(),
+        };
         let Some([grid]) = sheet["data"].as_array_mut().map(Vec::as_mut_slice) else {
             return Err("Incomplete CHECK-IN grid".into());
         };
@@ -115,6 +139,7 @@ impl Grid {
             title,
             column_count,
             rows,
+            merges,
         })
     }
 }

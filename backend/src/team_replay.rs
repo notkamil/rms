@@ -13,10 +13,58 @@ use crate::registration_snapshot::RegistrationSnapshot;
 pub struct TeamProjection {
     pub sequence: i64,
     pub registration: Option<RegistrationSnapshot>,
+    pub active_disqualification: Option<Decision>,
+    pub latest_admission: Option<Decision>,
+    pub has_violation: bool,
+}
+
+#[derive(Debug)]
+pub struct Decision {
+    pub id: Uuid,
+    pub sequence: i64,
+    pub actor_kind: String,
+    pub actor_id: Uuid,
+    pub occurred_at_ms: i64,
+    pub payload: Value,
+}
+
+// Both replay and the card fold the same ordered journal into effective decisions.
+pub(crate) fn apply_decision<T>(
+    ban: &mut Option<T>,
+    admission: &mut Option<T>,
+    has_violation: &mut bool,
+    kind: &str,
+    late: bool,
+    violation: bool,
+    entry: impl FnOnce() -> T,
+) {
+    match kind {
+        "admission.marked" if !late => {
+            *admission = Some(entry());
+            *has_violation |= violation;
+        }
+        "admission.cancelled" => {
+            *admission = None;
+            *has_violation = false;
+        }
+        "disqualification.applied" => {
+            *ban = Some(entry());
+            *has_violation = false;
+        }
+        "disqualification.lifted" => {
+            *ban = None;
+            *has_violation = false;
+        }
+        _ => {}
+    }
 }
 
 #[derive(sqlx::FromRow)]
 struct Event {
+    id: Uuid,
+    actor_kind: String,
+    actor_id: Option<Uuid>,
+    occurred_at_ms: i64,
     contest_id: Uuid,
     team_id: Uuid,
     sequence: i64,
@@ -73,6 +121,46 @@ impl TeamProjection {
                 }
                 self.registration = Some(snapshot);
             }
+            (
+                "disqualification.applied"
+                | "disqualification.lifted"
+                | "admission.marked"
+                | "admission.cancelled",
+                1,
+            ) => {
+                if event.kind != "admission.marked"
+                    && event.payload["reason"]
+                        .as_str()
+                        .is_none_or(|r| r.trim().is_empty())
+                {
+                    return Err("missing decision reason".into());
+                }
+                let actor_id = event.actor_id.ok_or("missing decision actor")?;
+                let violation = !event.payload["disqualification_id"].is_null();
+                if violation
+                    && self.active_disqualification.as_ref().is_none_or(|ban| {
+                        event.payload["disqualification_id"] != ban.id.to_string()
+                    })
+                {
+                    return Err("incident references an inactive disqualification".into());
+                }
+                apply_decision(
+                    &mut self.active_disqualification,
+                    &mut self.latest_admission,
+                    &mut self.has_violation,
+                    &event.kind,
+                    event.payload["late"] == true,
+                    violation,
+                    || Decision {
+                        id: event.id,
+                        sequence: event.sequence,
+                        actor_kind: event.actor_kind,
+                        actor_id,
+                        occurred_at_ms: event.occurred_at_ms,
+                        payload: event.payload,
+                    },
+                );
+            }
             (kind, version) => return Err(format!("unsupported event {kind} v{version}")),
         }
         self.sequence = event.sequence;
@@ -86,7 +174,8 @@ pub async fn replay(
     db: &mut PgConnection,
 ) -> Result<BTreeMap<(Uuid, Uuid), TeamProjection>, String> {
     let mut events = sqlx::query_as::<_, Event>(
-        "SELECT contest_id, team_id, sequence, kind, format_version, payload
+        "SELECT id, contest_id, team_id, sequence, kind, format_version, payload,
+                actor_kind, actor_id, floor(extract(epoch FROM occurred_at) * 1000)::bigint AS occurred_at_ms
          FROM team_events ORDER BY team_id, sequence",
     )
     .fetch(db);

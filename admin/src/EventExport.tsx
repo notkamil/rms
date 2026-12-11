@@ -16,6 +16,7 @@ const checkinLabels: Record<string, MessageKey> = {
 }
 const messages = {
   occupied: 'eventExportOccupied',
+  merged: 'eventExportMerged',
   overlap: 'eventExportOverlap',
   invalid_header: 'eventExportHeader',
   invalid_team: 'eventExportTeam',

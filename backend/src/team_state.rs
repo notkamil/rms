@@ -35,6 +35,11 @@ pub struct HistoryEntry {
     pub received_at_ms: i64,
     pub time_source: String,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disqualification_id: Option<Uuid>,
+    pub late: bool,
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before_state: Option<Value>,
@@ -55,6 +60,8 @@ pub struct TeamState {
     pub active_disqualification: Option<HistoryEntry>,
     #[sqlx(skip)]
     pub history: Vec<HistoryEntry>,
+    #[sqlx(skip)]
+    pub has_violation: bool,
 }
 
 #[derive(Serialize)]
@@ -208,6 +215,15 @@ async fn load(
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
         if let Some(sequence) = entry.sequence {
             team.last_sequence = sequence;
+            crate::team_replay::apply_decision(
+                &mut team.active_disqualification,
+                &mut team.latest_admission,
+                &mut team.has_violation,
+                &entry.kind,
+                entry.late,
+                entry.disqualification_id.is_some(),
+                || entry.clone(),
+            );
         }
         team.history.push(entry);
     }

@@ -165,6 +165,7 @@ pub fn router(pool: PgPool, config: AdminConfig) -> Router {
         .merge(crate::admin_teams::router())
         .merge(crate::event_export::router())
         .merge(crate::hall_activation::router())
+        .merge(crate::team_actions::admin_router())
         .merge(crate::team_state::admin_router())
         .merge(crate::registration_conflicts::admin_router())
         .merge(crate::checkin_conflicts::router())
