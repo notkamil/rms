@@ -30,6 +30,47 @@ class TeamSearchScreenTest {
     @get:Rule val composeRule = createComposeRule()
 
     @Test
+    fun disqualificationClosesNewRegistrationAndShowsReason() {
+        val team = Team("t", "007", "University", "Lights", "", listOf("Ada", null, null))
+        val ban = TeamHistoryEntry("ban", 1, "disqualification.applied", null, "action", "Admin",
+            10, 11, "server", "Eligibility", null)
+        val original = ContestSnapshot("contest", "Round", listOf(team))
+        val banned = original.copy(teams = listOf(team.copy(state = TeamState(1, null, ban, listOf(ban), null, null))))
+        val refresh = mutableStateOf(0)
+        composeRule.setContent {
+            TeamSearchScreen(config = DevContestConfig("http://localhost", "contest", "Round", "token", true, false),
+                initialTeamNumber = "007", initialSnapshot = original, loadSnapshot = { original },
+                cachedSnapshot = { LocalContestView(banned, 1) }, refreshTick = refresh.value,
+                confirmRegistration = { _, _, _, _ -> error("must not submit") })
+        }
+        composeRule.onNodeWithTag("begin-team-registration").performClick()
+        composeRule.runOnIdle { refresh.value++ }
+        composeRule.onNodeWithText("Disqualified · Eligibility").assertExists()
+        composeRule.onNodeWithTag("begin-team-registration").assertIsNotEnabled()
+    }
+
+    @Test
+    fun reducingPermissionsClosesAnOpenEditAndKeepsTeamDetails() {
+        val writable = mutableStateOf(true)
+        val team = Team("t", "007", "University", "Lights", "", listOf("Ada", null, null),
+            registrationId = "r", registrationVersion = 1, freeComment = "Keep visible", receivedMaterials = setOf("pack"))
+        val snapshot = ContestSnapshot("contest", "Round", listOf(team))
+        composeRule.setContent {
+            TeamSearchScreen(config = DevContestConfig("http://localhost", "contest", "Round", "token", true, false),
+                initialTeamNumber = "007", initialSnapshot = snapshot, loadSnapshot = { snapshot },
+                canRegister = writable.value, confirmRegistration = { _, _, _, _ -> error("must not submit") })
+        }
+        composeRule.onNodeWithTag("edit-team-comment").performClick()
+        composeRule.runOnIdle { writable.value = false }
+        composeRule.onNodeWithText("Registrar comment: Keep visible").assertExists()
+        composeRule.onNodeWithText("Received materials: pack").assertExists()
+        for (tag in listOf("edit-team-materials", "edit-team-comment", "edit-team-full")) {
+            composeRule.onNodeWithTag(tag).assertIsNotEnabled()
+        }
+        composeRule.onNodeWithTag("clear-team-result").assertIsEnabled()
+    }
+
+    @Test
     fun teamsDirectoryRendersLongMixedScriptTextAndSearchesSyntheticSurname() {
         val longName = "龍と猫 👩🏽‍💻 ${"сверхдлинное название ".repeat(20)}"
         val team = Team("team-007", "007", "Үлгі мектебі + Школа Лунного Моста", longName,

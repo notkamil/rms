@@ -52,9 +52,9 @@ internal fun List<OutgoingOperation>.recentTeamActions(contestId: String): List<
 internal data class TeamUploadActivity(val waiting: Int, val sending: Boolean)
 
 internal fun List<OutgoingOperation>.teamUploadActivity(contestId: String): TeamUploadActivity {
-    val scoped = filter { it.contestId == contestId && it.targetKind == "team" }
+    val scoped = filter { it.contestId == contestId && it.targetKind in setOf("team", ADMISSION) }
     return TeamUploadActivity(
-        waiting = scoped.count { it.state in setOf("pending", "sending", "paused") },
+        waiting = scoped.count { it.state in setOf("pending", "sending", "paused", AWAITING_REPLY) },
         sending = scoped.any { it.state == "sending" },
     )
 }

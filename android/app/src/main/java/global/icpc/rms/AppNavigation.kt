@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 
 internal enum class AppTab(@StringRes val title: Int, @StringRes val heading: Int, val icon: Int, val selectedIcon: Int) {
     Registration(R.string.check_in_title, R.string.check_in_title, R.drawable.ic_tab_how_to_reg, R.drawable.ic_tab_how_to_reg_fill1),
+    Admission(R.string.admission_tab, R.string.admission_title, R.drawable.ic_badge_location_home, R.drawable.ic_badge_location_home),
     Teams(R.string.teams_tab, R.string.teams_tab, R.drawable.ic_tab_groups, R.drawable.ic_tab_groups_fill1),
     Synchronization(R.string.synchronization_tab, R.string.synchronization_title, R.drawable.ic_tab_sync, R.drawable.ic_tab_sync_fill1),
     Badges(R.string.badges_tab, R.string.badges_tab, R.drawable.ic_tab_badge, R.drawable.ic_tab_badge_fill1),
@@ -105,10 +106,11 @@ private fun HeaderSyncIndicator(state: HeaderSyncState, onClick: () -> Unit) {
 }
 
 @Composable
-internal fun AppBottomNavigation(selected: AppTab, onSelect: (AppTab) -> Unit) {
+internal fun AppBottomNavigation(selected: AppTab, showAdmission: Boolean = false, onSelect: (AppTab) -> Unit) {
     HorizontalDivider()
     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
         AppTab.entries.forEach { tab ->
+            if (tab == AppTab.Admission && !showAdmission) return@forEach
             NavigationBarItem(
                 selected = selected == tab,
                 onClick = { onSelect(tab) },

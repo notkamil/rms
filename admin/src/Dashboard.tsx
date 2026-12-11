@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import { t } from './i18n'
+import { teamUrl, type TeamFilters } from './teamFilters'
 import { displayTime, INITIAL_DISPLAY_OFFSET_MINUTES } from './displayTime'
 import { RegistrationConflicts } from './RegistrationConflicts'
 import { CheckinDiscrepancies } from './CheckinDiscrepancies'
 
 type ContestStats = {
   id: string; name: string; total_teams: number; registered_teams: number; registered_with_comment: number
+  unregistered_teams: number; admitted_teams: number; registered_not_admitted: number
+  admitted_not_registered: number; disqualified_teams: number; teams_with_violation: number
   pending: number; inflight: number; blocked: number; undelivered: number; unresolved_conflicts: number
   last_successful_delivery_ms: number | null; checkin_bound: boolean; badges_bound: boolean
   checkin_spreadsheet_id: string | null; checkin_sheet_gid: number | null
@@ -144,10 +147,18 @@ export function Dashboard({ csrfToken, displayOffsetMinutes = INITIAL_DISPLAY_OF
         const spreadsheetUrl = contest.checkin_spreadsheet_id && /^[A-Za-z0-9_-]+$/.test(contest.checkin_spreadsheet_id)
           && Number.isSafeInteger(contest.checkin_sheet_gid) && (contest.checkin_sheet_gid ?? -1) >= 0
           ? `https://docs.google.com/spreadsheets/d/${contest.checkin_spreadsheet_id}/edit#gid=${contest.checkin_sheet_gid}` : null
+        const countLink = (label: string, count: number, filters: TeamFilters) =>
+          <div className={filters.violation ? 'overview-violation' : undefined}><dt>{label}</dt><dd><a href={teamUrl(contest.id, filters)} aria-label={`${label} ${count}`}>{count}</a></dd></div>
         return <div key={contest.id} className="overview-content">
           <dl className="overview-facts">
-            <div><dt>{t('overviewTotalTeams')}</dt><dd>{contest.total_teams}</dd></div>
-            <div><dt>{t('overviewRegisteredTotal')}</dt><dd>{contest.registered_teams}</dd></div>
+            {contest.teams_with_violation > 0 && countLink(t('overviewViolations'), contest.teams_with_violation, { violation: true })}
+            {countLink(t('overviewTotalTeams'), contest.total_teams, {})}
+            {countLink(t('overviewRegisteredTotal'), contest.registered_teams, { registered: true })}
+            {countLink(t('teamsNotRegistered'), contest.unregistered_teams, { registered: false })}
+            {countLink(t('teamAdmitted'), contest.admitted_teams, { admitted: true })}
+            {countLink(t('overviewRegisteredNotAdmitted'), contest.registered_not_admitted, { registered: true, admitted: false })}
+            {countLink(t('overviewAdmittedNotRegistered'), contest.admitted_not_registered, { registered: false, admitted: true })}
+            {contest.disqualified_teams > 0 && countLink(t('overviewDisqualified'), contest.disqualified_teams, { disqualified: true })}
             <div><dt>{t('overviewRegisteredPlain')}</dt><dd>{contest.registered_teams - contest.registered_with_comment}</dd></div>
             <div><dt>{t('overviewRegisteredWithComment')}</dt><dd>{contest.registered_with_comment}</dd></div>
           </dl>

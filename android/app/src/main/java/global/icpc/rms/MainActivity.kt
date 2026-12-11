@@ -102,6 +102,8 @@ internal fun TeamSearchScreen(
     editRegistration: suspend (DevContestConfig, Team, String, RegistrationDraft) -> ConfirmationResult = { _, _, _, _ -> error("Edit callback is not configured") },
     updateMaterials: suspend (DevContestConfig, Team, String, Set<String>) -> ConfirmationResult = { _, _, _, _ -> error("Materials callback is not configured") },
     editComment: suspend (DevContestConfig, Team, String, String) -> ConfirmationResult = { _, _, _, _ -> error("Comment callback is not configured") },
+    canRegister: Boolean = true,
+    displayOffsetMinutes: Int = INITIAL_DISPLAY_OFFSET_MINUTES,
     sheetsPollIntervalMillis: Long = 2_000L,
     onFormStateChange: (Boolean) -> Unit = {},
     initialTeamNumber: String? = null,
@@ -126,10 +128,10 @@ internal fun TeamSearchScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var number by rememberSaveable(config.contestId, initialTeamNumber) { mutableStateOf(initialTeamNumber.orEmpty()) }
     var searchedNumber by rememberSaveable(config.contestId, initialTeamNumber) { mutableStateOf(initialTeamNumber) }
-    var registrationTeamId by remember { mutableStateOf<String?>(null) }
-    var registrationEditing by remember { mutableStateOf(false) }
-    var lateMaterialsTeamId by remember { mutableStateOf<String?>(null) }
-    var shortCommentTeamId by remember { mutableStateOf<String?>(null) }
+    var registrationTeamId by remember(canRegister) { mutableStateOf<String?>(null) }
+    var registrationEditing by remember(canRegister) { mutableStateOf(false) }
+    var lateMaterialsTeamId by remember(canRegister) { mutableStateOf<String?>(null) }
+    var shortCommentTeamId by remember(canRegister) { mutableStateOf<String?>(null) }
     var registrationMessage by rememberSaveable { mutableStateOf<String?>(null) }
     val snapshotLoadMutex = remember { Mutex() }
     val keyboardVisible = !directoryMode && WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -155,7 +157,7 @@ internal fun TeamSearchScreen(
         onFormStateChange(registrationTeamId != null || lateMaterialsTeamId != null || shortCommentTeamId != null)
     }
 
-    LaunchedEffect(selected, reload, refreshTick) {
+    LaunchedEffect(selected, reload, refreshTick, canRegister) {
         if (!selected || !config.configured) return@LaunchedEffect
         val cacheOnly = refreshTick != appliedRefreshTick
         appliedRefreshTick = refreshTick
@@ -163,6 +165,7 @@ internal fun TeamSearchScreen(
         error = null
         try {
             snapshot = snapshotLoadMutex.withLock {
+                if (!canRegister && !cacheOnly) cachedSnapshot?.invoke(config.contestId)?.let { snapshot = it.snapshot }
                 if (cacheOnly) cachedSnapshot?.invoke(config.contestId)?.snapshot ?: loadSnapshot(config)
                 else loadSnapshot(config)
             }
@@ -199,6 +202,11 @@ internal fun TeamSearchScreen(
     val registrationTeam = registrationTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
     val lateMaterialsTeam = lateMaterialsTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
     val shortCommentTeam = shortCommentTeamId?.let { id -> snapshot?.teams?.firstOrNull { it.id == id } }
+    LaunchedEffect(registrationTeam?.registrationBan, lateMaterialsTeam?.registrationBan, shortCommentTeam?.registrationBan) {
+        if (registrationTeam?.registrationBan != null) registrationTeamId = null
+        if (lateMaterialsTeam?.registrationBan != null) lateMaterialsTeamId = null
+        if (shortCommentTeam?.registrationBan != null) shortCommentTeamId = null
+    }
     androidx.activity.compose.BackHandler(
         enabled = (directoryMode || keyboardVisible || searchedNumber != null) &&
             registrationTeam == null && lateMaterialsTeam == null && shortCommentTeam == null,
@@ -339,6 +347,9 @@ internal fun TeamSearchScreen(
                                 Text(stringResource(R.string.contestant_slot, index + 1, slot ?: stringResource(R.string.empty_value)))
                             }
                         }
+                        if (!config.devRoute) TeamStateCard(team, snapshot!!.hallAdmissionEnabled, displayOffsetMinutes) { conflictId ->
+                            RegistrationConflictClient(config.backendUrl, config.token).load(config.contestId, conflictId)
+                        }
                     }
                 }
                 if (config.devRoute) {
@@ -363,19 +374,19 @@ internal fun TeamSearchScreen(
                               Modifier.weight(1f).testTag("clear-team-result"), onClick = ::clearSelection)
                           TeamActionIconButton(R.drawable.ic_checkin_edit_document, R.string.edit_materials,
                               Modifier.weight(1f).testTag("edit-team-materials"),
-                              filled = true, enabled = team.localOperationState != "paused", onClick = {
+                              filled = true, enabled = canRegister && team.localOperationState != "paused", onClick = {
                                   registrationMessage = null
                                   lateMaterialsTeamId = team.id
                               })
                           TeamActionIconButton(R.drawable.ic_checkin_edit_note, R.string.edit_comment,
                               Modifier.weight(1f).testTag("edit-team-comment"),
-                              filled = true, enabled = team.localOperationState != "paused", onClick = {
+                              filled = true, enabled = canRegister && team.localOperationState != "paused", onClick = {
                                   registrationMessage = null
                                   shortCommentTeamId = team.id
                               })
                           TeamActionIconButton(R.drawable.ic_checkin_edit, R.string.full_edit,
                               Modifier.weight(1f).testTag("edit-team-full"),
-                              filled = true, enabled = team.localOperationState != "paused", onClick = {
+                              filled = true, enabled = canRegister && team.localOperationState != "paused", onClick = {
                                   registrationMessage = null
                                   registrationEditing = true
                                   registrationTeamId = team.id
@@ -389,7 +400,8 @@ internal fun TeamSearchScreen(
                           if (visibleTeam != null) {
                               TeamActionIconButton(R.drawable.ic_checkin_group_add, R.string.begin_registration,
                                   Modifier.weight(1f).testTag("begin-team-registration"),
-                                  filled = true, enabled = visibleTeam.localOperationId == null, onClick = {
+                                  filled = true, enabled = canRegister && visibleTeam.registrationBan == null &&
+                                      visibleTeam.localOperationId == null, onClick = {
                                   registrationMessage = null
                                   registrationEditing = false
                                   registrationTeamId = visibleTeam.id

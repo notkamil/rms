@@ -400,19 +400,20 @@ async fn phone_resolve(
     State(pool): State<PgPool>,
     Path((contest_id, id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(request): Json<ResolutionRequest>,
+    Json(request): Json<installation_access::PhoneCommand<ResolutionRequest>>,
 ) -> Result<(StatusCode, Json<crate::registration::RegistrationResult>), StatusCode> {
     let actor = installation_access::authenticate(&pool, &headers).await?;
-    if request.installation_id != Some(actor) {
+    if request.command.installation_id != Some(actor) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let result = crate::registration_update::resolve_conflict(
+    let result = crate::registration_update::resolve_submission(
         &pool,
         contest_id,
         id,
-        &request,
+        &request.command,
         "registrar",
         actor,
+        request.submission()?,
     )
     .await
     .map_err(resolve_error_status)?;

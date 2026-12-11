@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="admission_tab">Admit</string>
+    <string name="admission_title">Hall admission</string>
+    <string name="admission_confirm">Admit team</string>
+    <string name="admission_exception">Admit anyway</string>
+    <string name="admission_retry">Retry request</string>
+    <string name="admission_wait">Waiting for the server…</string>
+    <string name="admission_unknown">No reply from the server. The admission may already be recorded.</string>
+    <string name="admission_success">Team %s admitted</string>
+    <string name="admission_failure">Could not save the request. Keep this card open and try again.</string>
+    <string name="admission_review">The team status has changed. Review the latest details before confirming.</string>
+    <string name="admission_banned">The team is disqualified.</string>
+    <string name="admission_violation">Admitted offline during disqualification.</string>
+    <string name="admission_awaiting">No reply. Open this team in Admit to retry or continue offline.</string>
+    <string name="admission_offline">Offline. Team details may be out of date.</string>
+    <string name="admission_continue">Continue offline and keep trying to send</string>
+    <string name="admission_offline_confirm">Admit offline</string>
+    <string name="admission_exception_offline">Admit anyway offline</string>
+    <string name="admission_pending">Admission on this device by %1$s · %2$s. Waiting to send.</string>
+    <string name="admission_saved">Team %s saved on this device. Delivery will retry automatically.</string>
+</resources>

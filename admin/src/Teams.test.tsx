@@ -14,15 +14,20 @@ const teams = [
     slots: ['Alex Vale', null, null], registration_id: null, free_comment: '', participant_changes: [], received_materials: [] },
 ]
 
+function teamState(kind: string) {
+  return { ok: true, json: async () => ({
+    contest_id: 'contest-1', team_id: 'team-1', registration_id: 'reg-1', registration_version: 2,
+    last_sequence: 1, hall_admission_enabled: false, latest_admission: null, active_disqualification: null,
+    history: [{ id: 'audit-1', source: 'action', kind, actor_name: 'Fictional registrar',
+      before_state: { version: 1 }, after_state: { version: 2 }, time_source: 'server',
+      occurred_at_ms: 1730000000000, received_at_ms: 1730000000000 }],
+  }) }
+}
+
 test('filters team cards by participant and shows the read-only registration summary and team history', async () => {
   const fetchMock = vi.fn(async (path: string) => {
     if (path === '/api/admin/contests/contest-1/teams') return { ok: true, json: async () => ({ teams, material_types: [{ key: 'TRD' }] }) }
-    if (path.startsWith('/api/admin/audit?')) {
-      const url = new URL(path, 'http://localhost')
-      expect(url.searchParams.get('contest_id')).toBe('contest-1')
-      expect(url.searchParams.get('team_id')).toBe('team-1')
-      return { ok: true, json: async () => ({ events: [{ id: 'audit-1', source: 'registration', action: 'registration.edit', actor_name: 'Fictional registrar', team_number: '007', before_state: { version: 1 }, after_state: { version: 2 }, created_at_ms: 1730000000000 }], next_cursor: null }) }
-    }
+    if (path === '/api/admin/contests/contest-1/teams/team-1/state') return teamState('registration.edit')
     throw new Error(`Unexpected request: ${path}`)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -52,11 +57,7 @@ test('one Refresh updates the team card and its history while retaining the sele
     if (path === '/api/admin/contests/contest-1/teams') return { ok: true, json: async () => ({
       teams: [{ ...teams[0], free_comment: version ? 'Updated note' : 'Needs a quiet room' }], material_types: [],
     }) }
-    if (path.startsWith('/api/admin/audit?')) return { ok: true, json: async () => ({
-      events: [{ id: `audit-${version}`, source: 'registration', action: version ? 'registration.edit' : 'registration.confirm',
-        actor_name: 'Fictional registrar', team_number: '007', before_state: null, after_state: null,
-        created_at_ms: 1730000000000 }], next_cursor: null,
-    }) }
+    if (path === '/api/admin/contests/contest-1/teams/team-1/state') return teamState(version ? 'registration.edit' : 'registration.confirm')
     throw new Error(`Unexpected request: ${path}`)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -85,7 +86,7 @@ test('post-save notice follows the saved registration through Sheets delivery', 
       sheetsState = 'pending'
       return { ok: true, json: async () => ({ outcome: 'accepted' }) }
     }
-    if (path.startsWith('/api/admin/audit?')) return { ok: true, json: async () => ({ events: [], next_cursor: null }) }
+    if (path === '/api/admin/contests/contest-1/teams/team-1/state') return teamState('registration.edit')
     throw new Error(`Unexpected request: ${path}`)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -149,4 +150,40 @@ test('Teams polls every 15 seconds only while visible and keeps search on refres
   version = 2
   fireEvent(document, new Event('visibilitychange'))
   await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+})
+
+test('shows independent team states and server-ordered migration, actions and service history after refresh', async () => {
+  let enabled = false
+  const history = [
+    { id: 'legacy', source: 'legacy', kind: 'registration.confirm', actor_name: 'Old registrar',
+      time_source: 'server', occurred_at_ms: 0, received_at_ms: 0, after_state: { version: 1 } },
+    { id: 'initial', source: 'migration', kind: 'registration.initial', actor_name: 'System',
+      time_source: 'migration', occurred_at_ms: 1000, received_at_ms: 1000, sequence: 1 },
+    { id: 'edit', source: 'action', kind: 'registration.changed', operation_kind: 'comment.update',
+      actor_name: 'Remote registrar', time_source: 'device', occurred_at_ms: 0, received_at_ms: 3000, sequence: 2 },
+    { id: 'delivery', source: 'service', kind: 'sheets.delivery', actor_name: 'Sheets',
+      time_source: 'server', occurred_at_ms: 4000, received_at_ms: 4000, outcome: 'blocked' },
+  ]
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/teams')) return { ok: true, json: async () => ({ teams, material_types: [] }) }
+    if (path.endsWith('/teams/team-1/state')) return { ok: true, json: async () => ({
+      contest_id: 'contest-1', team_id: 'team-1', registration_id: 'reg-1', registration_version: 5,
+      hall_admission_enabled: enabled, last_sequence: 2, latest_admission: null, active_disqualification: null, history,
+    }) }
+    throw new Error(path)
+  })
+  render(<Teams contestId="contest-1" selectedTeamId="team-1" displayOffsetMinutes={180} />)
+  expect(await screen.findByText('Hall admission disabled')).toBeTruthy()
+  expect(screen.getByText('No active disqualification')).toBeTruthy()
+  expect(screen.getByText('Registered')).toBeTruthy()
+  expect(screen.getByText(/Initial transfer/)).toBeTruthy()
+  expect(screen.getByText(/Old registrar · registration.confirm/)).toBeTruthy()
+  expect(screen.getByText(/Sheets · sheets.delivery/).textContent).toContain('blocked')
+  expect(screen.getByText(/Remote registrar · comment.update/).textContent).toContain('01.01.70 03:00:00 UTC+3')
+  expect(screen.getByText(/Received.*01.01.70 03:00:03 UTC\+3/)).toBeTruthy()
+  expect(screen.getAllByText(/Server time/).length).toBeGreaterThan(0)
+  enabled = true
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(await screen.findByText('Not admitted')).toBeTruthy()
+  expect(screen.getAllByText(/Remote registrar · comment.update/)).toHaveLength(1)
 })

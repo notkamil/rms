@@ -32,7 +32,7 @@ class InstallationAccessClientTest {
                         val response = when (path) {
                             "/api/installations/hello" -> """{"service":"icpc-check-in"}"""
                             "/api/installations" -> """{"installation_id":"device-id"}"""
-                            "/api/installations/me" -> """{"public_code":"5963","revoked":false,"contests":[{"id":"contest-id","name":"Test contest"}],"contest_requests":[],"badges":[{"id":"badge-id","role":"printer"}],"badge_requests":[]}"""
+                            "/api/installations/me" -> """{"public_code":"5963","revoked":false,"contests":[{"id":"contest-id","name":"Test contest"},{"id":"admit","name":"Entrance","permissions":["hall_admission"]},{"id":"both","name":"Full","permissions":["registration","hall_admission"]},{"id":"none","name":"None","permissions":[]},{"id":"register","name":"Registration","permissions":["registration"]}],"contest_requests":[],"badges":[{"id":"badge-id","role":"printer"}],"badge_requests":[]}"""
                             else -> """{"request_id":"request-id","state":"pending"}"""
                         }.toByteArray(Charsets.UTF_8)
                         val header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response.size}\r\nConnection: close\r\n\r\n"
@@ -46,6 +46,8 @@ class InstallationAccessClientTest {
             val client = InstallationAccessClient(url, "device-secret")
             client.enroll(InstallationIdentity("device-id", "Alex", url, "device-secret"))
             val status = client.status()
+            assertEquals(listOf(true, false, true, false, true), status.contests.map { it.canRegister })
+            assertEquals(listOf(false, true, true, false, false), status.contests.map { it.canAdmit })
             assertEquals("printer", status.badgeRole)
             assertEquals("5963", status.publicCode)
             assertEquals("badge-id", status.badgeSheetId)

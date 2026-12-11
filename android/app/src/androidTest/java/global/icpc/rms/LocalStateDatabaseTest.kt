@@ -12,7 +12,9 @@ import androidx.room.RoomDatabase
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.net.ServerSocket
 import java.util.UUID
+import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -23,6 +25,187 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LocalStateDatabaseTest {
+    @Test fun transientIntakeFailureStillDeliversAdmissionBeyondAFullBatch() = runBlocking {
+        assertIndependentDelivery(registrationFirst = true)
+    }
+
+    @Test fun transientAdmissionFailureStillDeliversRegistrationWithoutSendingItsDependent() = runBlocking {
+        assertIndependentDelivery(registrationFirst = false)
+    }
+
+    private suspend fun assertIndependentDelivery(registrationFirst: Boolean) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, LocalStateDatabase::class.java).build()
+        val server = ServerSocket(0)
+        try {
+            val dao = database.localState()
+            val device = InstallationIdentity("phone", "Door", "http://127.0.0.1:${server.localPort}", "secret")
+            val access = InstallationAccessStatus("1234", revoked = false,
+                contests = listOf(AccessContest("c", "Round", setOf("registration", "hall_admission"))),
+                contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+            dao.saveAccess(CachedAccess(device.id, Gson().toJson(access), 1))
+            val registration = OutgoingOperation(operationId = "registration", installationId = device.id,
+                serverUrl = device.serverUrl, contestId = "c", badgeSheetId = null, targetKind = "team",
+                targetId = "t", kind = "registration.confirm", path = "/api/contests/c/operations",
+                body = """{"operation_id":"registration"}""")
+            val admission = registration.copy(operationId = "mark", targetKind = ADMISSION, kind = ADMISSION_MARK,
+                path = "/api/contests/c/teams/t/actions", body = """{"operation_id":"mark","offline_passage":true}""")
+            if (!registrationFirst) dao.insertOperation(admission)
+            dao.insertOperation(registration)
+            dao.insertOperation(registration.copy(operationId = "dependent", kind = "registration.edit"))
+            dao.insertDependency(OperationDependency("dependent", "registration"))
+            if (registrationFirst) {
+                repeat(10) { dao.insertOperation(registration.copy(operationId = "other-$it", targetId = "t-$it")) }
+                dao.insertOperation(admission)
+            }
+            server.soTimeout = 5000
+            val responder = thread(isDaemon = true) {
+                repeat(2) {
+                    val socket = runCatching { server.accept() }.getOrNull() ?: return@thread
+                    socket.use {
+                        val reader = socket.getInputStream().bufferedReader()
+                        val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+                        val size = headers.first { it.startsWith("Content-Length:", true) }.substringAfter(':').trim().toInt()
+                        repeat(size) { reader.read() }
+                        val intake = headers.first().contains("/operations")
+                        val failed = intake == registrationFirst
+                        val status = if (failed) "503 Unavailable" else "200 OK"
+                        val response = when {
+                            failed -> "{}"
+                            intake -> """{"operation_id":"registration","state":"queued"}"""
+                            else -> """{"operation_id":"mark","outcome":"accepted","sequence":2}"""
+                        }
+                        socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Length: ${response.length}\r\n" +
+                            "Connection: close\r\n\r\n" + response).toByteArray())
+                    }
+                }
+            }
+            assertEquals(DrainOutcome.Retry, LocalOperationDelivery(database).drain(device))
+            assertEquals(if (registrationFirst) "accepted" else "pending", dao.operation("mark")?.state)
+            assertEquals(if (registrationFirst) "sending" else "queued", dao.operation("registration")?.state)
+            assertEquals("pending", dao.operation("dependent")?.state)
+            responder.join(5000)
+        } finally {
+            server.close()
+            database.close()
+        }
+    }
+
+    @Test fun denialAfterAnIntermediateSyncPersistsUntilLiftWithoutErasingAPreviousAdmission() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ban-${UUID.randomUUID()}.db"
+        fun open() = Room.databaseBuilder(context, LocalStateDatabase::class.java, name).build()
+        val device = InstallationIdentity("phone", "Door", "http://current", "secret")
+        val grant = AccessContest("c", "Round", setOf("registration", "hall_admission"))
+        val access = InstallationAccessStatus("1234", revoked = false, contests = listOf(grant),
+            contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+        fun snapshot(sequence: Int) = """{"id":"c","name":"Round","hall_admission_enabled":true,
+            "teams":[{"id":"t","number":"007","name":"Lights","univ":"University","source_revision":1,
+            "organizer_comment":"","slots":["Ada",null,null],"team_state":{"registration_id":null,
+            "last_sequence":$sequence,"history":[]}}]}"""
+        val card = parseContestSnapshot(snapshot(4)).admissionCard(grant, "007")!!
+        val command = card.request(device)
+        val first = open()
+        try {
+            val dao = first.localState()
+            dao.saveAccess(CachedAccess(device.id, Gson().toJson(access), 1))
+            dao.saveContest(CachedContest(device.id, "c", snapshot(5), 1))
+            dao.recordAdmissionReceipt(device, command, admissionReceipt(422,
+                """{"operation_id":"${command.operationId}","outcome":"rejected","reason":"team_disqualified",
+                "sequence":6,"disqualification_reason":"Eligibility"}""", command.operationId))
+            val earlier = card.request(device)
+            dao.recordAdmissionReceipt(device, earlier, DeliveryOutcome("accepted", admissionSequence = 7))
+        } finally { first.close() }
+        val second = open()
+        try {
+            val dao = second.localState()
+            val known = dao.applyReceipts(device.id, parseContestSnapshot(snapshot(5)))
+            assertEquals("Eligibility", known.admissionCard(grant, "007")?.ban?.reason)
+            assertEquals("Door", known.admissionCard(grant, "007")?.previous?.actorName)
+            assertEquals("Eligibility", known.findByNumber("007")?.registrationBan?.reason)
+            assertNull(second.prepareAdmission(device, card, command, offline = true))
+            assertNull(dao.operation(command.operationId))
+            val lifted = dao.applyReceipts(device.id, parseContestSnapshot(snapshot(8)))
+            assertNull(lifted.admissionCard(grant, "007")?.ban)
+            assertNull(lifted.findByNumber("007")?.registrationBan)
+        } finally {
+            second.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun offlineAdmissionSurvivesRestartAndPermissionStopsDoNotCrossActions() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "admission-${UUID.randomUUID()}.db"
+        fun open() = Room.databaseBuilder(context, LocalStateDatabase::class.java, name).build()
+        val device = InstallationIdentity("phone", "Door", "http://current", "secret")
+        val grant = AccessContest("c", "Round", setOf("registration", "hall_admission"))
+        val access = InstallationAccessStatus("1234", revoked = false, contests = listOf(grant),
+            contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+        val json = """{"id":"c","name":"Round","hall_admission_enabled":true,"teams":[{"id":"t","number":"007",
+            "name":"Lights","univ":"University","source_revision":1,"organizer_comment":"","slots":["A",null,null],
+            "team_state":{"registration_id":null,"last_sequence":4,"history":[]}}]}"""
+        val card = parseContestSnapshot(json).admissionCard(grant, "007")!!
+        val command = card.request(device)
+        val first = open()
+        try {
+            val dao = first.localState()
+            dao.saveAccess(CachedAccess(device.id, Gson().toJson(access), 1))
+            dao.saveContest(CachedContest(device.id, "c", json, 1))
+            first.prepareAdmission(device, card, command, offline = false)
+            assertNull(dao.nextOperation(device.id))
+            assertEquals(command.body, dao.awaitingAdmission(device.id, "c", "t")?.body)
+            try {
+                first.withTransaction {
+                    first.prepareAdmission(device, card, command, offline = true)
+                    error("disk full")
+                }
+                fail("must roll back")
+            } catch (e: IllegalStateException) { assertEquals("disk full", e.message) }
+            assertNull(dao.nextOperation(device.id))
+            assertEquals(command.body, dao.awaitingAdmission(device.id, "c", "t")?.body)
+            first.prepareAdmission(device, card, command, offline = true)
+        } finally { first.close() }
+        val second = open()
+        try {
+            val dao = second.localState()
+            val saved = requireNotNull(dao.nextOperation(device.id))
+            assertEquals(command.operationId, saved.operationId)
+            assertEquals(command.offlinePassage().body, saved.body)
+            assertEquals(saved, dao.lastLocalAdmission(device.id, "c", "t"))
+            assertNull(dao.awaitingAdmission(device.id, "c", "t"))
+            assertNotNull(dao.operationSnapshot(command.operationId))
+            val repeatCard = parseContestSnapshot(json).admissionCard(grant, "007", saved)!!
+            second.prepareAdmission(device, repeatCard, repeatCard.request(device), offline = true)
+            assertEquals(2, dao.pendingOperations(device.id, 10).size)
+            dao.insertOperation(saved.copy(sequenceNo = 0, operationId = "registration", targetKind = "team",
+                kind = "registration.confirm", path = "/api/contests/c/operations"))
+            assertEquals(1, dao.pausePermissionScope(device.id, device.serverUrl, "contest", "c", "other"))
+            assertEquals(2, dao.pendingOperations(device.id, 10).size)
+            dao.setOperationState("registration", "pending", null)
+            assertEquals(2, dao.pausePermissionScope(device.id, device.serverUrl, ADMISSION, "c", "other"))
+            assertEquals("registration", dao.nextOperation(device.id)?.operationId)
+            dao.setOperationState(saved.operationId, "rejected", "hall_admission_permission_required")
+            dao.savePermissionStop(PermissionStop(device.id, device.serverUrl, "contest", "c"))
+            dao.savePermissionStop(PermissionStop(device.id, device.serverUrl, ADMISSION, "c"))
+            val registrationOnly = access.copy(contests = listOf(grant.copy(permissions = setOf("registration"))))
+            assertEquals(0, dao.resumeGrantedAdmissions(device, registrationOnly))
+            assertEquals(1, dao.resumeGrantedAdmissions(device, access))
+            assertNull(dao.permissionStop(device.id, device.serverUrl, ADMISSION, "c"))
+            assertNotNull(dao.permissionStop(device.id, device.serverUrl, "contest", "c"))
+            assertEquals(listOf(ADMISSION, "team"), dao.pendingOperations(device.id, 10).map { it.targetKind })
+        } finally { second.close() }
+        val third = open()
+        try {
+            val rejected = third.localState().operation(command.operationId)
+            assertEquals("hall_admission_permission_required", rejected?.reason)
+            assertEquals("rejected", rejected?.state)
+        } finally {
+            third.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun fictionalUnicodeAndSqlShapedTextSurvivesRoomCacheAndOutbox() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "text-edge-${UUID.randomUUID()}.db"
@@ -144,6 +327,36 @@ class LocalStateDatabaseTest {
         } finally {
             database.close()
             context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun downgradeCoversDependentEditsAndStillPollsUnknownReceipts() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, LocalStateDatabase::class.java).build()
+        try {
+            val dao = database.localState()
+            fun operation(id: String, contest: String, state: String) = OutgoingOperation(
+                operationId = id, installationId = "phone", serverUrl = "http://current",
+                contestId = contest, badgeSheetId = null, targetKind = "team", targetId = "team",
+                kind = "registration.edit", path = "/api/contests/$contest/operations", body = "{}", state = state)
+            dao.insertOperation(operation("first", "a", "queued"))
+            dao.insertOperation(operation("dependent", "a", "pending"))
+            dao.insertDependency(OperationDependency("dependent", "first"))
+            dao.insertOperation(operation("uncertain", "a", "sending"))
+            dao.insertOperation(operation("other", "b", "pending"))
+            val reduced = InstallationAccessStatus("1234", revoked = false,
+                contests = listOf(AccessContest("a", "A", setOf("hall_admission")), AccessContest("b", "B")),
+                contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+            database.withTransaction { dao.pauseUnauthorizedOperations("phone", reduced) }
+            assertEquals(listOf("first", "uncertain"),
+                dao.queuedOperationsAfter("phone", "http://current", 0, 5).map { it.operationId })
+            dao.setOperationState("first", "accepted", null)
+            assertEquals("paused", dao.operation("dependent")?.state)
+            assertEquals(listOf("other"), dao.pendingOperations("phone", 10).map { it.operationId })
+            assertEquals(listOf("other"),
+                dao.uploadCandidates("phone", "http://current").filter(reduced::canRetry).map { it.operationId })
+        } finally {
+            database.close()
         }
     }
 

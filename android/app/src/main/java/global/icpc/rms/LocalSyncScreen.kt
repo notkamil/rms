@@ -34,13 +34,13 @@ import kotlinx.coroutines.launch
 internal enum class SyncStateFilter { All, OnDevice, Queued, Accepted, Problems }
 
 internal fun List<OutgoingOperation>.forContest(contestId: String, filter: SyncStateFilter): List<OutgoingOperation> =
-    asSequence().filter { it.contestId == contestId && it.targetKind == "team" }
+    asSequence().filter { it.contestId == contestId && it.targetKind in setOf("team", ADMISSION) }
         .filter { operation -> when (filter) {
             SyncStateFilter.All -> true
-            SyncStateFilter.OnDevice -> operation.state in setOf("pending", "sending", "paused")
+            SyncStateFilter.OnDevice -> operation.state in setOf("pending", "sending", "paused", AWAITING_REPLY)
             SyncStateFilter.Queued -> operation.state == "queued"
             SyncStateFilter.Accepted -> operation.state == "accepted"
-            SyncStateFilter.Problems -> operation.state in setOf("conflict", "rejected", "blocked", "paused")
+            SyncStateFilter.Problems -> operation.state in setOf("conflict", "rejected", "blocked", "paused", AWAITING_REPLY)
         } }
         .sortedByDescending(OutgoingOperation::sequenceNo)
         .toList()
@@ -68,6 +68,7 @@ internal fun LocalSyncScreen(identity: InstallationIdentity, contestId: String, 
     uploadPhase: ManualSyncPhase = ManualSyncPhase.Ready,
     canUpload: Boolean = false,
     onDownload: () -> Unit = {}, onUpload: () -> Unit = {},
+    canRegister: Boolean = true,
     onFormStateChange: (Boolean) -> Unit) {
     val operations by localState.operations(identity.id).collectAsState(initial = emptyList())
     val listState = rememberLazyListState()
@@ -79,7 +80,7 @@ internal fun LocalSyncScreen(identity: InstallationIdentity, contestId: String, 
     var materialTypes by remember(contestId) { mutableStateOf<List<MaterialType>>(emptyList()) }
     var lastDownloadAt by remember(identity.id, contestId) { mutableStateOf<Long?>(null) }
     var lastUploadAt by remember(identity.id) { mutableStateOf<Long?>(null) }
-    var recoveryOperationId by remember(contestId) { mutableStateOf<String?>(null) }
+    var recoveryOperationId by remember(contestId, canRegister) { mutableStateOf<String?>(null) }
     var selectedOperationId by rememberSaveable(contestId) { mutableStateOf<String?>(null) }
     var resolvingOperationId by rememberSaveable(contestId) { mutableStateOf<String?>(null) }
 
@@ -111,7 +112,7 @@ internal fun LocalSyncScreen(identity: InstallationIdentity, contestId: String, 
     }
     if (resolvingOperation != null) {
         ConflictResolutionScreen(identity, resolvingOperation, serverTeams[resolvingOperation.targetId],
-            materialTypes, displayOffsetMinutes, localState,
+            materialTypes, displayOffsetMinutes, localState, canRegister = canRegister,
             onBack = { resolvingOperationId = null; selectedOperationId = resolvingOperation.operationId },
             onQueued = { resolvingOperationId = null; selectedOperationId = null })
         return
@@ -121,7 +122,7 @@ internal fun LocalSyncScreen(identity: InstallationIdentity, contestId: String, 
             teamNumbers[selectedOperation.targetId] ?: selectedOperation.targetId,
             serverTeams[selectedOperation.targetId], localState, displayOffsetMinutes,
             onBack = { selectedOperationId = null; resolvingOperationId = null },
-            onRecover = { recoveryOperationId = selectedOperation.operationId; selectedOperationId = null },
+            onRecover = if (canRegister) ({ recoveryOperationId = selectedOperation.operationId; selectedOperationId = null }) else null,
             onResolve = { resolvingOperationId = selectedOperation.operationId; selectedOperationId = null })
         return
     }

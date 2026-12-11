@@ -101,6 +101,7 @@ internal fun operationDebugData(operation: OutgoingOperation, snapshot: LocalOpe
 }
 
 internal fun operationActionStringId(kind: String): Int? = when (kind) {
+    ADMISSION_MARK -> R.string.admission_title
     "registration.confirm" -> R.string.sync_action_registration
     "registration.edit" -> R.string.sync_action_registration_edit
     "materials.update", "materials.receive" -> R.string.sync_action_materials_update
@@ -135,8 +136,9 @@ private fun fieldLabel(key: String): String = when (key) {
 
 @Composable
 internal fun OperationStateLine(operation: OutgoingOperation, team: Team?) {
-    val problem = operation.state in setOf("conflict", "rejected", "blocked", "paused") ||
-        (operation.state == "accepted" && team?.sheetsState == "blocked")
+    val sheetsBlocked = operation.targetKind == "team" && team?.sheetsState == "blocked"
+    val problem = operation.state in setOf("conflict", "rejected", "blocked", "paused", AWAITING_REPLY) ||
+        (operation.state == "accepted" && sheetsBlocked)
     val delivery = if (operation.state == "accepted") acceptedDelivery(operation, team) else null
     val icon = when {
         problem -> R.drawable.ic_delivery_warning
@@ -146,6 +148,7 @@ internal fun OperationStateLine(operation: OutgoingOperation, team: Team?) {
         else -> R.drawable.ic_delivery_phone
     }
     val label = stringResource(when {
+        operation.state == AWAITING_REPLY -> R.string.admission_awaiting
         operation.state == "conflict" -> R.string.sync_state_conflict
         operation.state == "resolved" && operation.reason == "conflict_resolved_elsewhere" ->
             R.string.sync_state_resolved_elsewhere
@@ -153,7 +156,7 @@ internal fun OperationStateLine(operation: OutgoingOperation, team: Team?) {
         operation.state == "rejected" -> R.string.sync_state_rejected
         operation.state == "blocked" -> R.string.sync_state_blocked
         operation.state == "paused" -> R.string.sync_state_paused
-        team?.sheetsState == "blocked" && operation.state == "accepted" -> R.string.sync_state_blocked_sheets
+        sheetsBlocked && operation.state == "accepted" -> R.string.sync_state_blocked_sheets
         delivery == AcceptedDelivery.Sheets -> R.string.sync_delivered_to_sheets
         delivery == AcceptedDelivery.NewerVersionInSheets -> R.string.sync_delivered_newer_version
         delivery == AcceptedDelivery.Server -> R.string.sync_accepted_by_server
@@ -169,12 +172,15 @@ internal fun OperationStateLine(operation: OutgoingOperation, team: Team?) {
         })
         Text(label, style = MaterialTheme.typography.bodyMedium)
     }
+    if (operation.targetKind == ADMISSION && operation.reason != null) {
+        Text(operationReasonLabel(LocalContext.current, operation.reason), color = MaterialTheme.colorScheme.error)
+    }
 }
 
 @Composable
 internal fun OperationDetailScreen(operation: OutgoingOperation, contestId: String,
     teamNumber: String, serverTeam: Team?, localState: LocalStateRepository,
-    displayOffsetMinutes: Int, onBack: () -> Unit, onRecover: () -> Unit, onResolve: () -> Unit) {
+    displayOffsetMinutes: Int, onBack: () -> Unit, onRecover: (() -> Unit)?, onResolve: () -> Unit) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -198,7 +204,7 @@ internal fun OperationDetailScreen(operation: OutgoingOperation, contestId: Stri
         operation.reason?.takeUnless { operation.state == "resolved" }?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
         }
-        if (rejectedRecoveryData(operation) != null) {
+        if (onRecover != null && rejectedRecoveryData(operation) != null) {
             Button(onClick = onRecover) { Text(stringResource(R.string.recovery_open)) }
         }
         if (operation.state == "conflict") {

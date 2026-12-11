@@ -56,7 +56,9 @@ async fn textual_reason_migration_preserves_existing_reason_and_audit() {
     .execute(&mut conn)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO registrations (id, team_id, source_revision_at_registration, created_by_kind, created_by_id, last_changed_by_kind, last_changed_by_id) VALUES ($1,$2,1,'registrar',$3,'registrar',$3)")
+    sqlx::query("INSERT INTO teams (id, contest_id, number, source_revision) VALUES (gen_random_uuid(),$1,'008',1)")
+        .bind(contest).execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO registrations (id, team_id, source_revision_at_registration, created_by_kind, created_by_id, last_changed_by_kind, last_changed_by_id, version) VALUES ($1,$2,1,'registrar',$3,'registrar',$3,9)")
         .bind(registration).bind(team).bind(installation).execute(&mut conn).await.unwrap();
     sqlx::query("INSERT INTO participant_changes (id, registration_id, slot_no, kind, original_name_snapshot, absence_reason_code, absence_reason_details) VALUES ($1,$2,1,'absent','Ada Mercer','other','Travel delay')")
         .bind(Uuid::new_v4()).bind(registration).execute(&mut conn).await.unwrap();
@@ -80,6 +82,50 @@ async fn textual_reason_migration_preserves_existing_reason_and_audit() {
         row.get::<String, _>("absence_reason_text"),
         "Other: Travel delay"
     );
+    let snapshot: serde_json::Value = sqlx::query_scalar(
+        "SELECT snapshot FROM registration_snapshot_v1 WHERE contest_id = $1 AND team_id = $2",
+    )
+    .bind(contest)
+    .bind(team)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(snapshot["id"], registration.to_string());
+    assert_eq!(snapshot["slots"], serde_json::json!([]));
+    let absent = &snapshot["participant_changes"][0];
+    assert_eq!(absent["original_name_snapshot"], "Ada Mercer");
+    assert_eq!(absent["absence_reason_code"], "other");
+    assert_eq!(absent["absence_reason_details"], "Travel delay");
+    assert_eq!(absent["absence_reason_text"], "Other: Travel delay");
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(e) FROM team_events e WHERE contest_id = $1")
+            .bind(contest)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["team_id"], team.to_string());
+    assert_eq!(event["kind"], "registration.initial");
+    assert_eq!(event["actor_kind"], "system");
+    assert_eq!(event["time_source"], "migration");
+    assert!(event["operation_id"].is_null());
+    assert_eq!(event["sequence"], 1);
+    assert_eq!(event["format_version"], 1);
+    assert_eq!(event["payload"]["operation_kind"], "migration");
+    assert_eq!(event["payload"]["snapshot"]["version"], 9);
+    assert_eq!(event["payload"]["snapshot"], snapshot);
+    for mutation in [
+        "UPDATE team_events SET sequence = 2",
+        "DELETE FROM team_events",
+        "TRUNCATE team_events",
+    ] {
+        let error = conn.execute(mutation).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+    }
     let audit: serde_json::Value =
         sqlx::query_scalar("SELECT after_state FROM registration_audit WHERE operation_id = $1")
             .bind(operation)

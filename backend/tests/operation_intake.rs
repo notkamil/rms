@@ -78,8 +78,16 @@ async fn queued_receipt_is_durable_idempotent_and_separate_from_business_result(
         kind: "registration.confirm".into(),
         payload: json!({"operation_id":operation,"installation_id":installation,"source_revision":1,
             "base_version":0,"organizer_comment_ack":true,"participant_changes":[],"free_comment":"",
-            "received_materials":[]}),
+            "received_materials":[],"occurred_at_ms":1735787045123_i64}),
     };
+    for invalid in [json!(-1), json!(i64::MAX), json!("yesterday")] {
+        let mut bad = registration.clone();
+        bad.payload["occurred_at_ms"] = invalid;
+        assert!(matches!(
+            operation_intake::enqueue(&pool, contest, &bad).await,
+            Err(operation_intake::IntakeError::Invalid)
+        ));
+    }
     let receipt = operation_intake::enqueue(&pool, contest, &registration)
         .await
         .unwrap();
@@ -112,6 +120,37 @@ async fn queued_receipt_is_durable_idempotent_and_separate_from_business_result(
         Err(operation_intake::IntakeError::Reused)
     ));
 
+    // Simulate a storage failure during receipt finalization. None of the
+    // business transaction may escape, and retrying must still work.
+    sqlx::query("ALTER TABLE operation_intake ADD CONSTRAINT fail_accept CHECK (state <> 'accepted') NOT VALID")
+        .execute(&pool).await.unwrap();
+    assert!(operation_intake::process_one(&pool).await.is_err());
+    let escaped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM client_operations WHERE operation_id = $1)
+             OR EXISTS (SELECT FROM registrations WHERE team_id = $2)
+             OR EXISTS (SELECT FROM team_events WHERE team_id = $2)
+             OR EXISTS (SELECT FROM registration_audit WHERE operation_id = $1)
+             OR EXISTS (SELECT FROM sheets_outbox WHERE team_id = $2)
+             OR EXISTS (SELECT FROM change_events WHERE operation_id = $1)",
+    )
+    .bind(operation)
+    .bind(team)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !escaped,
+        "registration partially committed without its queue receipt"
+    );
+    sqlx::query("ALTER TABLE operation_intake DROP CONSTRAINT fail_accept")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE operation_intake SET next_attempt_at = now() WHERE operation_id = $1")
+        .bind(operation)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(operation_intake::process_one(&pool).await.unwrap());
     let processed = operation_intake::status(&pool, installation, operation)
         .await
@@ -119,6 +158,17 @@ async fn queued_receipt_is_durable_idempotent_and_separate_from_business_result(
         .unwrap();
     assert_eq!(processed.state, "accepted");
     assert_eq!(processed.result.unwrap().version, Some(1));
+    let recorded: (String, i64, bool) = sqlx::query_as(
+        "SELECT e.time_source, (extract(epoch FROM e.occurred_at) * 1000)::bigint,
+                e.received_at = q.created_at
+         FROM team_events e JOIN operation_intake q USING (operation_id)
+         WHERE e.operation_id = $1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, ("device".into(), 1735787045123, true));
     assert!(
         operation_intake::status(&pool, Uuid::new_v4(), operation)
             .await
@@ -148,7 +198,8 @@ async fn queued_receipt_is_durable_idempotent_and_separate_from_business_result(
         team_id: team,
         kind: "registration.comment".into(),
         payload: json!({"operation_id":comment_id,"installation_id":installation,"base_version":1,
-            "free_comment":"After crash","participant_changes":[],"received_materials":[]}),
+            "free_comment":"After crash","participant_changes":[],"received_materials":[],
+            "occurred_at_ms":1735787045124_i64}),
     };
     assert_eq!(
         operation_intake::enqueue(&pool, contest, &comment)
@@ -196,6 +247,43 @@ async fn queued_receipt_is_durable_idempotent_and_separate_from_business_result(
             .await
             .unwrap();
     assert_eq!(audit_count, 1);
+    let fallback: (String, bool) = sqlx::query_as(
+        "SELECT e.time_source, e.occurred_at = c.created_at AND e.received_at = c.created_at
+         FROM team_events e JOIN client_operations c USING (operation_id)
+         WHERE e.operation_id = $1",
+    )
+    .bind(comment_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fallback, ("server".into(), true));
+
+    // Before timestamp support, extras were included in the raw intake hash.
+    // Even an unparseable extra must not strand an existing receipt.
+    let mut legacy = comment.clone();
+    legacy.operation_id = Uuid::new_v4();
+    legacy.payload["operation_id"] = json!(legacy.operation_id);
+    legacy.payload["occurred_at_ms"] = json!("unknown");
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(
+            json!({"contest_id":contest,"request":legacy})
+                .to_string()
+                .as_bytes()
+        )
+    );
+    sqlx::query("WITH tick AS (UPDATE operation_intake_clock SET position=position+1 RETURNING position)
+        INSERT INTO operation_intake (position, operation_id, installation_id, contest_id, team_id, kind, request_hash, request_payload, state)
+        SELECT position,$1,$2,$3,$4,$5,$6,$7,'rejected' FROM tick")
+        .bind(legacy.operation_id).bind(installation).bind(contest).bind(team).bind(&legacy.kind)
+        .bind(hash).bind(&legacy.payload).execute(&pool).await.unwrap();
+    assert_eq!(
+        operation_intake::enqueue(&pool, contest, &legacy)
+            .await
+            .unwrap()
+            .state,
+        "rejected"
+    );
     assert_eq!(
         change_feed::page(&pool, contest, 0, 10)
             .await

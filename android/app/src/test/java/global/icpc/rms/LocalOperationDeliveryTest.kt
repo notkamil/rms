@@ -170,6 +170,31 @@ class LocalOperationDeliveryTest {
         kind = "registration.edit", path = path, body = "{}",
     )
 
+    private val reduced = InstallationAccessStatus("1234", revoked = false,
+        contests = listOf(AccessContest("a", "A", setOf("hall_admission")), AccessContest("b", "B")),
+        contestRequests = emptyList(), badgeRole = null, badgeSheetId = null, badgeRequests = emptyList())
+
+    @Test fun delayedEditStaysPausedAfterConfirmationWhileOtherContestCanRetry() {
+        val confirmation = pending(1, "a").copy(state = "queued", kind = "registration.confirm")
+        val dependent = pending(2, "a").copy(targetId = confirmation.targetId)
+        val other = pending(3, "b")
+        assertEquals(null, permissionHold(confirmation, reduced))
+        assertEquals(DeliveryOutcome("paused", "permission_denied"), permissionHold(dependent, reduced))
+        val readyAfterReceipt = listOf(dependent, other)
+        assertEquals(listOf(other), readyAfterReceipt.filter { permissionHold(it, reduced) == null })
+        assertEquals(listOf(other), readyAfterReceipt.filter(reduced::canRetry))
+    }
+
+    @Test fun uncertainIntakeOnlyPollsForReceiptAfterDowngrade() {
+        val sending = pending(1, "a").copy(state = "sending")
+        assertEquals(DeliveryOutcome("paused", "receipt_unknown"), permissionHold(sending, reduced))
+        assertEquals(DeliveryOutcome("paused", "permission_denied"),
+            permissionHold(sending.copy(state = "pending"), reduced))
+        assertEquals(null, permissionHold(sending.copy(contestId = "b"), reduced))
+        assertEquals(DeliveryOutcome("paused", "receipt_unknown"),
+            permissionHold(sending.copy(contestId = "b"), reduced.copy(revoked = true)))
+    }
+
     @Test fun headerUploadCountIncludesOnlyUnsentActionsForTheActiveContest() {
         val operations = listOf(
             pending(1, "a"), pending(2, "a").copy(state = "sending"),

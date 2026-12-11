@@ -200,6 +200,11 @@ li { margin: 0.5rem 0; }
 .settings-general h2 { margin: 0 0 0.4rem; font-size: 1.15rem; }
 .settings-general p { margin: 0 0 0.8rem; color: #617087; }
 .settings-general form { margin: 0; }
+.settings-general.event-export { max-width: 54rem; overflow-wrap: anywhere; }
+.event-export article { margin-top: 1rem; padding-top: 0.5rem; border-top: 1px solid var(--border-subtle); }
+.event-export article h3 { margin: 0.3rem 0 0.6rem; }
+.event-export table { table-layout: fixed; width: 100%; min-width: 32rem; margin-bottom: 0.5rem; }
+.event-export td, .event-export th { white-space: pre-wrap; vertical-align: top; }
 .settings-overview h2 { margin: 1.15rem 0 0.55rem; font-size: 1.08rem; }
 .settings-overview > p { margin: 0.55rem 0; }
 .settings-health-row, .settings-summary-row, .settings-account-row, .settings-installation-row {
@@ -259,7 +264,11 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .contest-teams { padding: 0.45rem 0; }
 .team-search { max-width: 35rem; font-weight: 600; }
 .team-search input { margin-top: 0.4rem; width: 100%; box-sizing: border-box; font-weight: 400; }
-.team-filters { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0.8rem 0 1rem; }
+.team-filters [role="group"] { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.team-filters label { display: grid; gap: 0.3rem; margin: 0; }
+.team-filters .violation-filter { display: flex; align-items: center; min-height: 2.5rem; color: var(--text-error); }
+.team-filters select { margin: 0; width: auto; }
+.team-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 0.9rem; margin: 0.8rem 0 1rem; }
 .team-filters button { margin: 0; }
 .team-filters .selected { border-color: #315d9b; background: #dce8f9; color: #172f54; }
 .team-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); gap: 0.75rem; }
@@ -281,6 +290,11 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .team-registration-facts p { display: grid; grid-template-columns: minmax(9rem, 12rem) minmax(0, 1fr); gap: 1rem; margin: 0; padding: 0.5rem 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 .team-registration-facts p:last-child { border-bottom: 0; }
 .team-registration-facts span { color: #4a5870; }
+.team-actions { margin-block: 1rem; }
+.team-actions summary { cursor: pointer; margin-block: 0.75rem; font-weight: 600; }
+.team-actions textarea { display: block; min-height: 4rem; width: min(100%, 34rem); box-sizing: border-box; margin-top: 0.35rem; }
+.team-admission-warning { padding: 0.6rem 1rem; background: #fff1cc; border-left: 0.4rem solid #aa6715; border-radius: 0.4rem; color: #623609; font-weight: 600; overflow-wrap: anywhere; }
+.team-admission-warning p { margin: 0.2rem 0; }
 .team-comment { white-space: pre-wrap; font-weight: 400; }
 .team-organizer-comment { overflow-wrap: anywhere; }
 .team-detail > h2 { margin: 1.4rem 0 0.35rem; font-size: 1.15rem; }
@@ -308,6 +322,7 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .overview-facts dt { color: #4a5870; }
 .overview-facts dd { margin: 0; font-weight: 650; text-align: right; overflow-wrap: anywhere; }
 .overview-configuration { grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 0.35rem; }
+.overview-facts .overview-violation dt, .overview-violation a { color: var(--text-error); font-weight: 700; }
 .overview-attention { color: var(--text-error); }
 @media (max-width: 48rem) { .overview-content { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 .badge-overview, .badge-operations, .badge-requests, .badge-history { padding: 0.45rem 0; }

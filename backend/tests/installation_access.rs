@@ -307,6 +307,10 @@ async fn onboarding_approval_revocation_and_terminal_denial() {
     )
     .await;
     assert_eq!(linked_badges["badges"][0]["role"], "registrar");
+    assert_eq!(
+        linked_badges["contests"][0]["permissions"],
+        json!(["registration"])
+    );
     let second_contest = Uuid::new_v4();
     sqlx::query("INSERT INTO contests (id, name) VALUES ($1, 'Second contest')")
         .bind(second_contest)
@@ -346,12 +350,33 @@ async fn onboarding_approval_revocation_and_terminal_denial() {
         "/api/admin/access/requests/{}/decision",
         second_request["request_id"].as_str().unwrap()
     );
+    for invalid in [
+        json!([]),
+        json!(["other"]),
+        json!(["registration", "registration"]),
+        Value::Null,
+    ] {
+        let response = call(
+            &app,
+            "POST",
+            &second_decision_path,
+            Some(json!({"kind":"contest","decision":"approved","permissions":invalid})),
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert!(matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ));
+    }
     assert_eq!(
         call(
             &app,
             "POST",
             &second_decision_path,
-            Some(json!({"kind":"contest","decision":"approved"})),
+            Some(json!({"kind":"contest","decision":"approved","permissions":["hall_admission"]})),
             None,
             Some(&cookie),
             Some(&csrf)
@@ -374,6 +399,10 @@ async fn onboarding_approval_revocation_and_terminal_denial() {
     )
     .await;
     assert_eq!(two_contests["contests"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        two_contests["contests"][0]["permissions"],
+        json!(["hall_admission"])
+    );
     let registration_path = format!("/api/contests/{contest}/teams/{team}/registrations");
     let first = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,"source_revision":1,"base_version":0,"organizer_comment_ack":false,"participant_changes":[],"free_comment":"","received_materials":[]});
     let accepted = call(
@@ -411,6 +440,185 @@ async fn onboarding_approval_revocation_and_terminal_denial() {
         .as_str()
         .unwrap();
     let revoke_path = format!("/api/admin/access/grants/{grant_id}/action");
+    let operations_path = format!("/api/contests/{contest}/operations");
+    let badge_path = format!("/api/badges/{badge_sheet}/categories");
+    let operation = || {
+        let id = Uuid::new_v4();
+        json!({"operation_id":id,"installation_id":installation,"team_id":team,"kind":"registration.comment",
+            "payload":{"operation_id":id,"installation_id":installation,"base_version":1,"free_comment":"Prohibited"}})
+    };
+    let deferred = operation();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &operations_path,
+            Some(deferred.clone()),
+            Some(SECRET),
+            None,
+            None
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    for (permissions, expected) in [
+        (json!([]), StatusCode::BAD_REQUEST),
+        (
+            json!(["registration", "hall_admission"]),
+            StatusCode::NO_CONTENT,
+        ),
+        (json!(["hall_admission"]), StatusCode::NO_CONTENT),
+    ] {
+        let response = call(
+            &app,
+            "POST",
+            &revoke_path,
+            Some(json!({"kind":"contest","action":"set_permissions","permissions":permissions})),
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+        if expected != StatusCode::NO_CONTENT {
+            continue;
+        }
+        let status = json_body(
+            call(
+                &app,
+                "GET",
+                "/api/installations/me",
+                None,
+                Some(SECRET),
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status["contests"][1]["permissions"], permissions);
+        let overview = json_body(
+            call(
+                &app,
+                "GET",
+                "/api/admin/access",
+                None,
+                None,
+                Some(&cookie),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            overview["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["id"] == grant_id && g["permissions"] == permissions)
+        );
+        let registration = permissions.as_array().unwrap().len() == 2;
+        assert_eq!(
+            !status["badges"].as_array().unwrap().is_empty(),
+            registration
+        );
+        assert_eq!(
+            call(&app, "GET", &badge_path, None, Some(SECRET), None, None)
+                .await
+                .status(),
+            if registration {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+    for path in [
+        &snapshot_path,
+        &changes_path,
+        &format!("/api/contests/{contest}/bootstrap"),
+    ] {
+        assert_eq!(
+            call(&app, "GET", path, None, Some(SECRET), None, None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for suffix in ["", "/edit", "/comment", "/materials/update"] {
+        let body = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,"source_revision":1,
+            "base_version":1,"organizer_comment_ack":true,"participant_changes":[],"free_comment":"Prohibited","received_materials":[]});
+        let response = call(
+            &app,
+            "POST",
+            &format!("{registration_path}{suffix}"),
+            Some(body),
+            Some(SECRET),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(json_body(response).await["reason"], "permission_denied");
+    }
+    let batch = [operation(), operation()];
+    let batch_result = call(
+        &app,
+        "POST",
+        &format!("{operations_path}/batch"),
+        Some(json!({"operations":batch})),
+        Some(SECRET),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(batch_result.status(), StatusCode::OK);
+    for item in std::iter::once(&deferred).chain(&batch) {
+        assert!(
+            icpc_check_in_backend::operation_intake::process_one(&pool)
+                .await
+                .unwrap()
+        );
+        let path = format!("/api/operations/{}", item["operation_id"].as_str().unwrap());
+        let receipt =
+            json_body(call(&app, "GET", &path, None, Some(SECRET), None, None).await).await;
+        assert_eq!(receipt["result"]["reason"], "permission_denied");
+    }
+    let team_state: (i64, String) =
+        sqlx::query_as("SELECT version,free_comment FROM registrations WHERE team_id=$1")
+            .bind(team)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(team_state, (1, String::new()));
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM team_events WHERE team_id=$1")
+        .bind(team)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    sqlx::query("INSERT INTO badge_access_grants (id,installation_id,badge_sheet_id,role,granted_by) SELECT $1,$2,$3,'printer',id FROM admin_accounts LIMIT 1")
+        .bind(Uuid::new_v4()).bind(installation).bind(badge_sheet).execute(&pool).await.unwrap();
+    let direct = json_body(
+        call(
+            &app,
+            "GET",
+            "/api/installations/me",
+            None,
+            Some(SECRET),
+            None,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(direct["badges"][0]["role"], "printer");
+    assert_eq!(
+        call(&app, "GET", &badge_path, None, Some(SECRET), None, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         call(
             &app,
@@ -815,6 +1023,7 @@ async fn onboarding_approval_revocation_and_terminal_denial() {
     assert!(actions.contains(&"code_rotated".to_owned()));
     assert!(actions.contains(&"request_approved".to_owned()));
     assert!(actions.contains(&"grant_revoked".to_owned()));
+    assert!(actions.contains(&"permissions_changed".to_owned()));
     assert!(actions.contains(&"printer_promoted".to_owned()));
     assert!(actions.contains(&"printer_demoted".to_owned()));
     assert!(actions.contains(&"installation_revoked".to_owned()));

@@ -11,6 +11,35 @@ import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicReference
 
 class TeamDirectoryTest {
+    @Test fun anotherRegistrarsConflictIsDiscoverableByItsOwnIdWithoutAnyLocalOperation() {
+        val event = """{"id":"another-phone-operation","source":"service","kind":"comment.update",
+            "actor_name":"Registrar","occurred_at_ms":10,"received_at_ms":20,"time_source":"server",
+            "outcome":"conflict","conflict_id":"conflict-id"}"""
+        val cached = sample.replaceFirst("\"id\": \"team-007\",",
+            """"id":"team-007","team_state":{"last_sequence":3,"history":[$event]},""")
+        val team = parseContestSnapshot(cached).findByNumber("007")!!
+        assertNull(team.localOperationId)
+        val entry = team.state!!.history.single()
+        assertEquals("another-phone-operation", entry.id)
+        assertEquals("conflict-id", entry.conflictId)
+    }
+
+    @Test
+    fun disqualificationSuppressesAnUnconfirmedDraftButKeepsAnAcceptedRegistrationEditable() {
+        val ban = TeamHistoryEntry("ban", 2, "disqualification.applied", null, "action", "Admin",
+            10, 11, "server", "Eligibility", null)
+        val team = parseContestSnapshot(sample).findByNumber("007")!!.copy(
+            state = TeamState(2, null, ban, listOf(ban), null, null))
+        val pending = team.copy(localOperationId = "local", localOperationState = "pending", freeComment = "Edit")
+        fun overlay(remote: Team) = ContestSnapshot("c", "Round", listOf(remote))
+            .withRegistrationDrafts(mapOf(team.id to pending), canRegister = true)
+        assertEquals(0, overlay(team).counts().registered)
+        assertEquals(team, overlay(team).findByNumber("007"))
+        val accepted = team.copy(registrationId = "reg", state = team.state!!.copy(registrationId = "reg"))
+        assertEquals(1, overlay(accepted).counts().registered)
+        assertEquals("Edit", overlay(accepted).findByNumber("007")!!.freeComment)
+    }
+
     @Test
     fun changePageRequiresContestAndMonotonicCursor() {
         val valid = """{"next_after":12,"has_more":false,"events":[{"contest_id":"contest-a","position":11},{"contest_id":"contest-a","position":12}]}"""
@@ -57,6 +86,60 @@ class TeamDirectoryTest {
           ]
         }
     """.trimIndent()
+
+    @Test
+    fun cachedSnapshotRetainsRemoteHistoryWithoutInventingMissingLegacyActions() {
+        val migrated = """
+            {"team_id":"team-007","registration_id":"reg","registration_version":5,"last_sequence":2,
+             "latest_admission":null,"active_disqualification":null,
+             "history":[
+               {"id":"old","source":"legacy","kind":"registration.confirm","actor_name":"A",
+                "time_source":"server","occurred_at_ms":100,"received_at_ms":100},
+               {"id":"migration","source":"migration","kind":"registration.initial","actor_name":"System",
+                "sequence":1,"time_source":"migration","occurred_at_ms":200,"received_at_ms":200},
+               {"id":"edit","source":"action","kind":"registration.changed","operation_kind":"comment.update",
+                "actor_name":"Remote volunteer","sequence":2,"time_source":"device","occurred_at_ms":50,"received_at_ms":300}
+             ]}
+        """.trimIndent()
+        val cached = sample.replaceFirst("\"id\": \"team-007\",", "\"id\": \"team-007\", \"team_state\": $migrated,")
+            .replaceFirst("\"registration_id\": null", "\"registration_id\": \"reg\", \"registration_version\": 5")
+            .replaceFirst("\"teams\":", "\"hall_admission_enabled\": true, \"teams\":")
+        val snapshot = parseContestSnapshot(cached)
+        assertTrue(snapshot.hallAdmissionEnabled)
+        val state = snapshot.findByNumber("007")!!.state!!
+        assertEquals(2L, state.lastSequence)
+        assertEquals("reg", state.registrationId)
+        assertEquals(5L, state.registrationVersion)
+        assertNull(state.latestAdmission)
+        assertNull(state.activeDisqualification)
+        assertEquals(listOf("legacy", "migration", "action"), state.history.map { it.source })
+        assertEquals("Remote volunteer", state.history.last().actorName)
+        assertEquals(50L, state.history.last().occurredAtMs)
+        assertEquals(300L, state.history.last().receivedAtMs)
+        assertEquals("device", state.history.last().timeSource)
+    }
+
+    @Test
+    fun pausedDependentEditCannotHideSyncedRegistrationOrRosterAfterDowngrade() {
+        val original = parseContestSnapshot(sample).findByNumber("007")!!
+        val pending = original.copy(registrationVersion = 2, freeComment = "Paused draft",
+            localOperationId = "dependent", localOperationState = "paused")
+        val change = ParticipantChangeDraft(1, "replacement", replacementName = "New", replacementSurname = "Member")
+        val confirmed = original.copy(registrationId = "accepted", registrationVersion = 1,
+            freeComment = "Server", participantChanges = listOf(change), receivedMaterials = setOf("bag"),
+            state = TeamState(1, null, null, emptyList(), "accepted", 1))
+        val server = ContestSnapshot("contest-test", "Round", listOf(confirmed))
+        val drafts = mapOf(original.id to pending)
+        val readOnly = server.withRegistrationDrafts(drafts, canRegister = false)
+        assertEquals(confirmed, readOnly.findByNumber("007"))
+        assertEquals(listOf(confirmed), readOnly.searchTeams("Member", TeamFilter.Registered))
+        val writable = server.withRegistrationDrafts(drafts, canRegister = true).findByNumber("007")!!
+        assertEquals("Paused draft", writable.freeComment)
+        assertEquals("accepted", writable.registrationId)
+        assertEquals(2L, writable.registrationVersion)
+        assertEquals(1L, writable.state?.registrationVersion)
+        assertEquals("paused", writable.localOperationState)
+    }
 
     @Test
     fun bootstrapValidatesContestAndCursorBeforeCaching() {
@@ -248,6 +331,51 @@ class TeamDirectoryTest {
             assertEquals("007", snapshot.findByNumber("007")?.number)
             assert(request.get().contains("GET /api/dev/contests/contest-test/snapshot HTTP/1.1"))
             assert(request.get().contains("Authorization: Bearer test-token", ignoreCase = true))
+        }
+    }
+    @Test
+    fun syncReplacesCachedHistoryByTeamAndReadsActivationWithoutARegistrationChange() {
+        val registered = sample.replaceFirst("\"registration_id\": null", "\"registration_id\": \"reg\", \"registration_version\": 1")
+        val states = """{"contest_id":"contest-test","hall_admission_enabled":true,"teams":[
+            {"team_id":"team-058","registration_id":null,"registration_version":null,"last_sequence":0,
+             "history":[],"latest_admission":null,"active_disqualification":null},
+            {"team_id":"team-007","registration_id":"reg","registration_version":1,"last_sequence":1,
+             "latest_admission":null,"active_disqualification":null,
+             "history":[{"id":"confirmed","sequence":1,"source":"action","kind":"registration.confirmed",
+               "actor_name":"Remote volunteer","time_source":"server","occurred_at_ms":400,"received_at_ms":400}]}
+        ]}"""
+        val requests = mutableListOf<String>()
+        ServerSocket(0).use { server ->
+            server.soTimeout = 5_000
+            val worker = Thread {
+                repeat(5) {
+                    server.accept().use { socket ->
+                        val lines = socket.getInputStream().bufferedReader().lineSequence().takeWhile { it.isNotEmpty() }.toList()
+                        requests.add(lines.joinToString("\n"))
+                        val body = when {
+                            lines.first().startsWith("HEAD ") -> ""
+                            lines.first().contains("/team-states ") -> states
+                            else -> registered
+                        }.toByteArray()
+                        val header = "HTTP/1.1 200 OK\r\nX-Hall-Admission-Enabled: true\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                        socket.getOutputStream().write(header.toByteArray() + body)
+                    }
+                }
+            }
+            worker.isDaemon = true
+            worker.start()
+            val client = TeamSnapshotClient("http://127.0.0.1:${server.localPort}", "device", false)
+            val first = client.load("contest-test")
+            assertEquals("Remote volunteer", first.findByNumber("007")?.state?.history?.single()?.actorName)
+            assertTrue(first.findByNumber("058")!!.state!!.history.isEmpty())
+            assertTrue(first.hallAdmissionEnabled)
+            assertEquals(first, client.load("contest-test"))
+            assertTrue(client.hallAdmissionEnabled("contest-test"))
+
+            worker.join(5_000)
+            assertEquals(5, requests.size)
+            assertTrue(requests.all { it.contains("Authorization: Bearer device", ignoreCase = true) })
+            assertTrue(requests.last().startsWith("HEAD /api/contests/contest-test/team-states "))
         }
     }
 }

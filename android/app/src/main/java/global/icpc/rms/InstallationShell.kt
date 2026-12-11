@@ -73,7 +73,6 @@ internal fun InstallationShell(
     var addingContest by rememberSaveable { mutableStateOf(false) }
     var addingBadges by rememberSaveable { mutableStateOf(false) }
     var activeContestId by remember { mutableStateOf(store.activeContestId()) }
-    var lastKnownContest by remember { mutableStateOf<AccessContest?>(null) }
     var selectedTab by rememberSaveable { mutableStateOf(if (identity == null) AppTab.Settings else AppTab.Registration) }
     var formOpen by remember { mutableStateOf(false) }
     var badgeFormOpen by remember { mutableStateOf(false) }
@@ -91,6 +90,7 @@ internal fun InstallationShell(
     var accessServerReachable by remember { mutableStateOf<Boolean?>(null) }
     var receivingChanges by remember { mutableStateOf(false) }
     var overviewSnapshot by remember(identity?.id, activeContestId) { mutableStateOf<ContestSnapshot?>(null) }
+    var admissionSnapshot by remember(identity?.id, activeContestId) { mutableStateOf<ContestSnapshot?>(null) }
     val allOperations by remember(identity?.id) { localState.operations(identity?.id.orEmpty()) }
         .collectAsState(initial = emptyList())
 
@@ -124,11 +124,10 @@ internal fun InstallationShell(
                 val client = InstallationAccessClient(current.serverUrl, current.secret)
                 withContext(Dispatchers.IO) { client.enroll(current) }
                 val fresh = withContext(Dispatchers.IO) { client.status() }
-                localState.saveAccess(current.id, fresh)
+                localState.saveAccess(current, fresh)
                 status = fresh
                 accessRefreshFailed = false
                 accessServerReachable = true
-                fresh.contests.firstOrNull { it.id == activeContestId }?.let { lastKnownContest = it }
                 if (!formOpen && activeContestId !in fresh.contests.map { it.id }) {
                     activeContestId = fresh.contests.firstOrNull()?.id
                     activeContestId?.let(store::selectContest)
@@ -141,6 +140,8 @@ internal fun InstallationShell(
 
     LaunchedEffect(formOpen, status) {
         val fresh = status ?: return@LaunchedEffect
+        if (!fresh.canRegister(activeContestId)) formOpen = false
+        if (fresh.badgeSheetId == null) badgeFormOpen = false
         if (!formOpen && activeContestId !in fresh.contests.map { it.id }) {
             activeContestId = fresh.contests.firstOrNull()?.id
             activeContestId?.let(store::selectContest)
@@ -178,7 +179,7 @@ internal fun InstallationShell(
             busy = true; error = ""; message = ""
             try {
                 status = withContext(Dispatchers.IO) { InstallationAccessClient(current.serverUrl, current.secret).status() }
-                status?.let { localState.saveAccess(current.id, it) }
+                status?.let { localState.saveAccess(current, it) }
                 message = context.getString(R.string.roles_updated)
             } catch (exception: Exception) { error = exception.message ?: context.getString(R.string.access_connection_failed) }
             finally { busy = false }
@@ -198,11 +199,19 @@ internal fun InstallationShell(
         )
     }
 
-    val contest = status?.contests?.firstOrNull { it.id == activeContestId }
-        ?: lastKnownContest?.takeIf { formOpen && it.id == activeContestId }
+    val contest = status?.takeUnless { it.revoked }?.contests?.firstOrNull { it.id == activeContestId }
+    val showAdmission = contest?.canAdmit == true && overviewSnapshot?.hallAdmissionEnabled == true
+    LaunchedEffect(selectedTab, contest, showAdmission, contestRefreshTick, allOperations) {
+        if (selectedTab != AppTab.Admission || contest == null) return@LaunchedEffect
+        if (!contest.canAdmit || overviewSnapshot?.hallAdmissionEnabled == false) {
+            selectedTab = AppTab.Teams
+        } else if (showAdmission) {
+            admissionSnapshot = localState.cachedServerContest(identity!!.id, contest.id)
+        }
+    }
 
     val uploadAvailable = identity?.let { current -> allOperations.any { operation ->
-        operation.installationId == current.id && operation.serverUrl == current.serverUrl &&
+        status?.canRetry(operation) == true && operation.installationId == current.id && operation.serverUrl == current.serverUrl &&
             (operation.state in setOf("pending", "sending") ||
                 (operation.state == "paused" && operation.reason == "permission_denied") ||
                 (operation.state == "rejected" && operation.reason == "http_404" &&
@@ -269,7 +278,7 @@ internal fun InstallationShell(
         }
     }
     val headerSync = if (identity == null) null else if (contest != null && selectedTab in setOf(
-            AppTab.Registration, AppTab.Teams, AppTab.Synchronization)) {
+            AppTab.Registration, AppTab.Admission, AppTab.Teams, AppTab.Synchronization)) {
         val upload = allOperations.teamUploadActivity(contest.id)
         HeaderSyncState(serverReachable, receivingChanges || downloadPhase == ManualSyncPhase.Pending,
             upload.sending || uploadPhase == ManualSyncPhase.Pending, upload.waiting)
@@ -365,7 +374,7 @@ internal fun InstallationShell(
                                             withContext(Dispatchers.IO) { InstallationAccessClient(current.serverUrl, current.secret).requestContest(contestCode.trim()) }
                                             contestCode = ""; message = context.getString(R.string.access_request_pending)
                                             status = withContext(Dispatchers.IO) { InstallationAccessClient(current.serverUrl, current.secret).status() }
-                                            status?.let { localState.saveAccess(current.id, it) }
+                                            status?.let { localState.saveAccess(current, it) }
                                             addingContest = false
                                         } catch (exception: Exception) { error = exception.message ?: context.getString(R.string.access_request_failed) }
                                         finally { busy = false }
@@ -405,7 +414,7 @@ internal fun InstallationShell(
                                                             withContext(Dispatchers.IO) { InstallationAccessClient(current.serverUrl, current.secret).requestBadges(badgeCode.trim()) }
                                                             badgeCode = ""; message = context.getString(R.string.access_request_pending)
                                                             status = withContext(Dispatchers.IO) { InstallationAccessClient(current.serverUrl, current.secret).status() }
-                                                            status?.let { localState.saveAccess(current.id, it) }
+                                                            status?.let { localState.saveAccess(current, it) }
                                                             addingBadges = false
                                                         } catch (exception: Exception) { error = exception.message ?: context.getString(R.string.access_request_failed) }
                                                         finally { busy = false }
@@ -450,7 +459,7 @@ internal fun InstallationShell(
             } else if (selectedTab == AppTab.Synchronization && identity != null && contest != null) {
                 LocalSyncScreen(identity!!, contest.id, contest.name, contestRefreshTick, localState,
                     displayOffset(status?.displayOffsetMinutes), overview,
-                    downloadPhase, uploadPhase, uploadAvailable, startDownload, startUpload) { formOpen = it }
+                    downloadPhase, uploadPhase, uploadAvailable, startDownload, startUpload, canRegister = contest.canRegister) { formOpen = it }
             } else if (contest == null) {
                 AppEmptyState(
                     title = stringResource(R.string.no_contest_title),
@@ -458,11 +467,31 @@ internal fun InstallationShell(
                     action = stringResource(R.string.settings_title),
                     onAction = { selectedTab = AppTab.Settings },
                 )
+            } else if (selectedTab == AppTab.Admission) {
+                val current = identity!!
+                val directory = admissionSnapshot
+                if (showAdmission && directory != null) key(contest.id) {
+                    AdmissionScreen(current, contest, directory, allOperations,
+                        displayOffset(status?.displayOffsetMinutes),
+                        offline = serverReachable == false || (serverReachable == null && accessServerReachable == false),
+                        send = { card, command, offline ->
+                            val result = localState.admit(current, card, command, offline)
+                            if (result.state == "rejected") scope.launch {
+                                try { localState.downloadContest(current, contest.id) }
+                                catch (cancelled: CancellationException) { throw cancelled }
+                                catch (_: Exception) { /* Retain the last known restriction until sync. */ }
+                                if (activeContestId == contest.id) contestRefreshTick++
+                            }
+                            result
+                        })
+                } else Text(stringResource(R.string.loading_teams))
             } else if (selectedTab == AppTab.Teams) {
                 val current = identity!!
                 key(contest.id) {
                     TeamsScreen(
                         config = DevContestConfig(current.serverUrl, contest.id, contest.name, current.secret, true, devRoute = false),
+                        canRegister = contest.canRegister,
+                        displayOffsetMinutes = displayOffset(status?.displayOffsetMinutes),
                         refreshTick = contestRefreshTick,
                         recentOperations = allOperations,
                         overview = overview,
@@ -482,6 +511,8 @@ internal fun InstallationShell(
                 key(contest.id) {
                     TeamSearchScreen(
                         config = DevContestConfig(current.serverUrl, contest.id, contest.name, current.secret, true, devRoute = false),
+                        canRegister = contest.canRegister,
+                        displayOffsetMinutes = displayOffset(status?.displayOffsetMinutes),
                         initialSnapshot = overviewSnapshot,
                         refreshTick = contestRefreshTick,
                         overview = overview,
@@ -499,11 +530,11 @@ internal fun InstallationShell(
             }
             SnackbarHost(snackbarHost, Modifier.align(Alignment.BottomCenter))
         }
-        val inputScreen = selectedTab == AppTab.Registration || (selectedTab == AppTab.Teams && !formOpen) ||
+        val inputScreen = selectedTab == AppTab.Registration || selectedTab == AppTab.Admission || (selectedTab == AppTab.Teams && !formOpen) ||
             (selectedTab == AppTab.Badges && badgeFormOpen) || selectedTab == AppTab.Settings
         val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         if (!inputScreen || !keyboardOpen) {
-            AppBottomNavigation(selectedTab) { tab ->
+            AppBottomNavigation(selectedTab, showAdmission) { tab ->
                 if (tab != selectedTab) {
                     if (formOpen || badgeFormOpen) {
                         discardTarget = tab

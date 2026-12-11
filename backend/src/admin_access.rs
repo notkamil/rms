@@ -44,12 +44,32 @@ struct Decision {
     kind: String,
     decision: String,
     role: Option<String>,
+    #[serde(default, deserialize_with = "permissions_array")]
+    permissions: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct GrantAction {
     kind: String,
     action: String,
+    #[serde(default, deserialize_with = "permissions_array")]
+    permissions: Option<Vec<String>>,
+}
+
+// Only a missing field denotes a legacy request. An explicit null is invalid.
+fn permissions_array<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+fn validated_permissions(mut permissions: Vec<String>) -> Result<Vec<String>, StatusCode> {
+    permissions.sort_by_key(|permission| permission != "registration");
+    match permissions.as_slice() {
+        [one] if matches!(one.as_str(), "registration" | "hall_admission") => Ok(permissions),
+        [first, second] if first == "registration" && second == "hall_admission" => Ok(permissions),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
 }
 
 #[derive(Serialize)]
@@ -72,6 +92,8 @@ struct GrantView {
     resource_id: Uuid,
     resource_name: String,
     role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -126,13 +148,13 @@ async fn overview(
         requests.push(AccessRequestView { id: row.get("id"), kind: "badges", installation_id: row.get("installation_id"), display_name: row.get("display_name_snapshot"), resource_id: row.get("resource_id"), resource_name: "BADGES".into(), state: row.get("state") });
     }
     let mut grants = Vec::new();
-    for row in sqlx::query("SELECT g.id, g.installation_id, i.display_name || '#' || i.public_code AS display_name, g.contest_id AS resource_id, c.name AS resource_name FROM contest_access_grants g JOIN registrar_installations i ON i.id = g.installation_id JOIN contests c ON c.id = g.contest_id WHERE g.revoked_at IS NULL AND i.revoked_at IS NULL")
+    for row in sqlx::query("SELECT g.id, g.installation_id, i.display_name || '#' || i.public_code AS display_name, g.contest_id AS resource_id, c.name AS resource_name, g.permissions FROM contest_access_grants g JOIN registrar_installations i ON i.id = g.installation_id JOIN contests c ON c.id = g.contest_id WHERE g.revoked_at IS NULL AND i.revoked_at IS NULL")
         .fetch_all(&state.pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
-        grants.push(GrantView { id: row.get("id"), kind: "contest", installation_id: row.get("installation_id"), display_name: row.get("display_name"), resource_id: row.get("resource_id"), resource_name: row.get("resource_name"), role: "registrar".into() });
+        grants.push(GrantView { id: row.get("id"), kind: "contest", installation_id: row.get("installation_id"), display_name: row.get("display_name"), resource_id: row.get("resource_id"), resource_name: row.get("resource_name"), role: "registrar".into(), permissions: Some(row.get("permissions")) });
     }
     for row in sqlx::query("SELECT g.id, g.installation_id, i.display_name || '#' || i.public_code AS display_name, g.badge_sheet_id AS resource_id, g.role FROM badge_access_grants g JOIN registrar_installations i ON i.id = g.installation_id WHERE g.revoked_at IS NULL AND i.revoked_at IS NULL")
         .fetch_all(&state.pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
-        grants.push(GrantView { id: row.get("id"), kind: "badges", installation_id: row.get("installation_id"), display_name: row.get("display_name"), resource_id: row.get("resource_id"), resource_name: "BADGES".into(), role: row.get("role") });
+        grants.push(GrantView { id: row.get("id"), kind: "badges", installation_id: row.get("installation_id"), display_name: row.get("display_name"), resource_id: row.get("resource_id"), resource_name: "BADGES".into(), role: row.get("role"), permissions: None });
     }
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -227,6 +249,17 @@ async fn decide(
     if request.kind == "contest" && request.role.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let permissions = if request.kind == "contest" && request.decision == "approved" {
+        Some(validated_permissions(
+            request
+                .permissions
+                .unwrap_or_else(|| vec!["registration".into()]),
+        )?)
+    } else if request.permissions.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    } else {
+        None
+    };
     let (table, grant_table, column) = match request.kind.as_str() {
         "contest" => (
             "contest_access_requests",
@@ -263,9 +296,9 @@ async fn decide(
                 .bind(request.role.as_deref()).bind(session.admin.id).execute(&mut *tx).await
                 .map_err(|_| StatusCode::CONFLICT)?;
         } else {
-            sqlx::query(&format!("INSERT INTO {grant_table} (id, installation_id, {column}, granted_by) VALUES ($1,$2,$3,$4)"))
+            sqlx::query("INSERT INTO contest_access_grants (id, installation_id, contest_id, granted_by, permissions) VALUES ($1,$2,$3,$4,$5)")
                 .bind(Uuid::new_v4()).bind(installation_id).bind(resource_id)
-                .bind(session.admin.id).execute(&mut *tx).await
+                .bind(session.admin.id).bind(&permissions).execute(&mut *tx).await
                 .map_err(|_| StatusCode::CONFLICT)?;
         }
     }
@@ -284,7 +317,7 @@ async fn decide(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
-    audit(&mut tx, AuditEvent { admin_id: session.admin.id, action: if request.decision == "approved" { "request_approved" } else { "request_rejected" }, kind: Some(&request.kind), resource_id: Some(resource_id), installation_id: Some(installation_id), request_id: Some(id), grant_id: None, details: serde_json::json!({"role": request.role.as_deref().filter(|_| request.decision == "approved")}) }).await?;
+    audit(&mut tx, AuditEvent { admin_id: session.admin.id, action: if request.decision == "approved" { "request_approved" } else { "request_rejected" }, kind: Some(&request.kind), resource_id: Some(resource_id), installation_id: Some(installation_id), request_id: Some(id), grant_id: None, details: serde_json::json!({"role": request.role.as_deref().filter(|_| request.decision == "approved"), "permissions": permissions}) }).await?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -308,7 +341,22 @@ async fn change_grant(
     } else {
         "badge_sheet_id"
     };
+    let permissions = match (
+        request.kind.as_str(),
+        request.action.as_str(),
+        request.permissions,
+    ) {
+        ("contest", "set_permissions", Some(values)) => Some(validated_permissions(values)?),
+        (_, "set_permissions", _) | (_, _, Some(_)) => return Err(StatusCode::BAD_REQUEST),
+        _ => None,
+    };
     let statement = match request.action.as_str() {
+        "set_permissions" => "UPDATE contest_access_grants g SET permissions = $2
+                WHERE g.id = $1 AND g.revoked_at IS NULL
+                  AND EXISTS (SELECT 1 FROM registrar_installations i
+                              WHERE i.id = g.installation_id AND i.revoked_at IS NULL)
+                RETURNING g.installation_id, g.contest_id AS resource_id"
+            .to_owned(),
         "revoke" => format!(
             "UPDATE {table} SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL RETURNING installation_id, {column} AS resource_id"
         ),
@@ -328,6 +376,8 @@ async fn change_grant(
     let mut query = sqlx::query(&statement).bind(id);
     if request.action == "revoke" {
         query = query.bind(session.admin.id);
+    } else if let Some(values) = &permissions {
+        query = query.bind(values);
     }
     let changed = query
         .fetch_optional(&mut *tx)
@@ -340,6 +390,7 @@ async fn change_grant(
             admin_id: session.admin.id,
             action: match request.action.as_str() {
                 "revoke" => "grant_revoked",
+                "set_permissions" => "permissions_changed",
                 "promote_printer" => "printer_promoted",
                 "demote_registrar" => "printer_demoted",
                 _ => unreachable!(),
@@ -349,7 +400,10 @@ async fn change_grant(
             installation_id: Some(changed.get("installation_id")),
             request_id: None,
             grant_id: Some(id),
-            details: serde_json::json!({}),
+            details: match permissions {
+                Some(values) => serde_json::json!({"permissions": values}),
+                None => serde_json::json!({}),
+            },
         },
     )
     .await?;

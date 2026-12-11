@@ -53,7 +53,7 @@ class BadgeScreenTest {
         closeSoftKeyboard()
         composeRule.onNodeWithTag("create-badge-request").performClick()
         composeRule.waitUntil(5_000) { saved != null }
-        composeRule.onNodeWithText("007 · Carter").assertIsDisplayed()
+        composeRule.onNodeWithText("007☆ · Carter").assertIsDisplayed()
         composeRule.onAllNodesWithText("Pending").assertCountEquals(2)
         composeRule.onNodeWithText("At server · on way to Sheets").assertIsDisplayed()
     }

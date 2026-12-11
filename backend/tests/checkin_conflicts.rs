@@ -1,13 +1,18 @@
 use std::env;
 
-use axum::http::StatusCode;
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
 use icpc_check_in_backend::{
+    app_with_dev_token,
     checkin_conflicts::{self, ResolveRequest},
     checkin_outbox::CheckinProjection,
-    migrate,
+    migrate, registration_snapshot,
 };
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn fixture() -> (
@@ -106,35 +111,6 @@ fn request(resolution: &str, observed: &CheckinProjection) -> ResolveRequest {
     }
 }
 
-async fn cleanup(pool: &PgPool, contest: Uuid, admin: Uuid) {
-    for statement in [
-        "DELETE FROM change_events WHERE contest_id = $1",
-        "DELETE FROM registration_audit WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "DELETE FROM client_operations WHERE contest_id = $1",
-        "DELETE FROM registration_materials WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "DELETE FROM participant_changes WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "UPDATE sheets_outbox SET conflict_id = NULL WHERE contest_id = $1",
-        "DELETE FROM sheets_conflicts WHERE outbox_id IN (SELECT id FROM sheets_outbox WHERE contest_id = $1)",
-        "DELETE FROM sheets_outbox WHERE contest_id = $1",
-        "DELETE FROM registrations WHERE team_id IN (SELECT id FROM teams WHERE contest_id = $1)",
-        "DELETE FROM material_types WHERE contest_id = $1",
-        "DELETE FROM checkin_bindings WHERE contest_id = $1",
-        "DELETE FROM teams WHERE contest_id = $1",
-        "DELETE FROM contests WHERE id = $1",
-    ] {
-        sqlx::query(statement)
-            .bind(contest)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("DELETE FROM admin_accounts WHERE id = $1")
-        .bind(admin)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
 async fn manual_conversion_audits_and_unblocks_only_affected_team() {
@@ -149,6 +125,10 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     let preview = detail.manual_conversion_preview.unwrap();
     assert_eq!(preview.free_comment, "Manual note");
     assert_eq!(preview.received_materials, vec!["pack"]);
+    let before = registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+        .await
+        .unwrap()
+        .unwrap();
     let stale = checkin_conflicts::resolve_with_observed(
         &pool,
         conflict,
@@ -159,6 +139,13 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap_err();
     assert_eq!(stale.0, StatusCode::CONFLICT);
+    assert_eq!(
+        registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&before)
+    );
     let accepted = checkin_conflicts::resolve_with_observed(
         &pool,
         conflict,
@@ -169,6 +156,58 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap();
     assert_eq!(accepted.registration_version, 2);
+    let snapshot = registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.id, before.id);
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.free_comment, "Manual note");
+    assert_eq!(snapshot.last_changed_by_id, admin);
+    assert_eq!(snapshot.last_changed_by_kind, "admin");
+    assert_eq!(snapshot.materials.len(), 1);
+    let mark = &snapshot.materials[0];
+    assert_eq!(mark.key, "pack");
+    assert!(mark.received);
+    assert_eq!(mark.updated_by, None);
+    assert_eq!(mark.updated_by_admin_id, Some(admin));
+    assert_eq!(mark.updated_at, snapshot.updated_at);
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(e) FROM team_events e WHERE team_id = $1")
+            .bind(team)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor_kind"], "admin");
+    assert_eq!(events[0]["actor_id"], admin.to_string());
+    assert_eq!(events[0]["kind"], "registration.changed");
+    assert_eq!(
+        events[0]["payload"]["operation_kind"],
+        "sheets.manual_reconcile"
+    );
+    assert_eq!(events[0]["payload"]["snapshot"], json!(snapshot));
+    // Supply the observed row locally in place of a live Google read, then
+    // check what an existing client sees through the original HTTP route.
+    let response = app_with_dev_token(pool.clone(), Some("test-token".into()))
+        .oneshot(
+            Request::get(format!("/api/dev/contests/{contest}/snapshot"))
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let client: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap();
+    let updated = &client["teams"][0];
+    assert_eq!(updated["id"], team.to_string());
+    assert_eq!(updated["registration_id"], before.id.to_string());
+    assert_eq!(updated["registration_version"], 2);
+    assert_eq!(updated["free_comment"], "Manual note");
+    assert_eq!(updated["received_materials"], json!(["pack"]));
+    assert_eq!(updated["sheets_state"], "pending");
     let state: (i64, String) =
         sqlx::query_as("SELECT version, free_comment FROM registrations WHERE team_id = $1")
             .bind(team)
@@ -198,7 +237,6 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap_err();
     assert_eq!(later.0, StatusCode::CONFLICT);
-    cleanup(&pool, contest, admin).await;
 }
 
 #[tokio::test]
@@ -251,5 +289,11 @@ async fn keep_postgresql_preserves_confirmed_fingerprint_and_approves_one_rewrit
     .await
     .unwrap();
     assert_eq!(resolution, ("keep_postgresql".into(), admin));
-    cleanup(&pool, contest, admin).await;
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM team_events WHERE contest_id = $1")
+            .bind(contest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(event_count, 0);
 }

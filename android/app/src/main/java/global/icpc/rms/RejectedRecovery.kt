@@ -145,11 +145,14 @@ internal fun RejectedRecoveryScreen(
             Text(operation.body, style = MaterialTheme.typography.bodySmall)
             Text(stringResource(R.string.recovery_review_notice))
             finishedMessage?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-            val canEdit = (data.registration != null) || team.registrationId != null
+            val ban = team.registrationBan
+            val canEdit = ban == null && (data.registration != null || team.registrationId != null)
             Button(enabled = canEdit, onClick = { formStarted = true; onFormStateChange(true) }) {
                 Text(stringResource(R.string.recovery_open_form))
             }
-            if (!canEdit) Text(stringResource(R.string.recovery_needs_registration))
+            if (ban != null) Text(stringResource(R.string.team_state_disqualified, ban.reason.orEmpty()),
+                color = MaterialTheme.colorScheme.error)
+            else if (!canEdit) Text(stringResource(R.string.recovery_needs_registration))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = ::close) { Text(stringResource(R.string.back)) }

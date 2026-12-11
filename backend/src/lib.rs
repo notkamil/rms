@@ -13,6 +13,8 @@ pub mod change_feed;
 pub mod checkin_conflicts;
 pub mod checkin_outbox;
 pub mod display_time;
+pub mod event_export;
+pub mod hall_activation;
 pub mod import;
 pub mod installation_access;
 pub mod operation_intake;
@@ -20,10 +22,15 @@ pub mod ops_logging;
 pub mod registration;
 pub mod registration_conflicts;
 pub mod registration_domain;
+pub mod registration_snapshot;
 pub mod registration_update;
 pub mod replacement_badges;
 pub mod sheets;
 pub mod sheets_pacing;
+pub mod team_actions;
+pub mod team_events;
+pub mod team_replay;
+pub mod team_state;
 pub mod team_store;
 
 use axum::{
@@ -66,6 +73,8 @@ pub fn app_with_config(
     let installation_router = installation_access::router(pool.clone());
     let badge_router = badge_requests::router(pool.clone());
     let conflict_router = registration_conflicts::phone_router(pool.clone());
+    let team_action_router = team_actions::phone_router(pool.clone());
+    let team_state_router = team_state::phone_router(pool.clone());
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
@@ -97,6 +106,8 @@ pub fn app_with_config(
         .merge(admin_router)
         .merge(installation_router)
         .merge(conflict_router)
+        .merge(team_action_router)
+        .merge(team_state_router)
         .merge(badge_router)
 }
 

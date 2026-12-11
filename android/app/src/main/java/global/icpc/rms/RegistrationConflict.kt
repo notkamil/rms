@@ -48,7 +48,7 @@ internal fun parseRegistrationConflict(json: String): RegistrationConflict {
         return ConflictVersion(value.get("version").asLong,
             value.get("source_revision").asLong, draft)
     }
-    fun actor(key: String): String = root.getAsJsonObject(key)?.get("name")
+    fun actor(key: String): String = root.get(key)?.takeUnless { it.isJsonNull }?.asJsonObject?.get("name")
         ?.takeUnless { it.isJsonNull }?.asString.orEmpty()
     return RegistrationConflict(
         id = root.requiredString("id"), contestId = root.requiredString("contest_id"),
@@ -80,6 +80,7 @@ internal fun conflictResolutionBody(
     addProperty("operation_id", operationId)
     addProperty("installation_id", installationId)
     addProperty("expected_current_version", conflict.current.version)
+    addProperty("occurred_at_ms", System.currentTimeMillis())
     // The server ignores this local link. It lets the device release dependent
     // operations only after this resolution has itself been accepted.
     addProperty("conflicted_operation_id", conflict.operationId)
@@ -93,14 +94,16 @@ internal fun conflictResolutionBody(
     })
 }.toString()
 
-internal class RegistrationConflictClient(private val identity: InstallationIdentity) {
+internal class RegistrationConflictClient(private val serverUrl: String, private val token: String) {
+    constructor(identity: InstallationIdentity) : this(identity.serverUrl, identity.secret)
+
     fun loadForOperation(contestId: String, operationId: String): RegistrationConflict {
-        val connection = (URL("${identity.serverUrl.trimEnd('/')}/api/operations/$operationId")
+        val connection = (URL("${serverUrl.trimEnd('/')}/api/operations/$operationId")
             .openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
             readTimeout = 10_000
-            setRequestProperty("Authorization", "Bearer ${identity.secret}")
+            setRequestProperty("Authorization", "Bearer $token")
         }
         val conflictId = try {
             check(connection.responseCode == 200) { "Operation HTTP ${connection.responseCode}" }
@@ -115,16 +118,18 @@ internal class RegistrationConflictClient(private val identity: InstallationIden
     }
 
     fun load(contestId: String, conflictId: String): RegistrationConflict {
-        val connection = (URL("${identity.serverUrl.trimEnd('/')}/api/contests/$contestId/conflicts/$conflictId")
+        val connection = (URL("${serverUrl.trimEnd('/')}/api/contests/$contestId/conflicts/$conflictId")
             .openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
             readTimeout = 10_000
-            setRequestProperty("Authorization", "Bearer ${identity.secret}")
+            setRequestProperty("Authorization", "Bearer $token")
         }
         try {
             check(connection.responseCode == 200) { "Conflict HTTP ${connection.responseCode}" }
-            return parseRegistrationConflict(connection.inputStream.bufferedReader().use { it.readText() })
+            return parseRegistrationConflict(connection.inputStream.bufferedReader().use { it.readText() }).also {
+                require(it.id == conflictId && it.contestId == contestId) { "Unexpected registration conflict" }
+            }
         } finally { connection.disconnect() }
     }
 }

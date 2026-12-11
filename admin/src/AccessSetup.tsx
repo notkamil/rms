@@ -4,9 +4,30 @@ import { t } from './i18n'
 
 type Resource = { id: string; kind: 'contest' | 'badges'; name: string; code_configured: boolean; code_value?: string | null }
 type AccessRequest = { id: string; kind: Resource['kind']; installation_id: string; display_name: string; resource_id: string; resource_name: string; state: string }
-type Grant = { id: string; kind: Resource['kind']; installation_id: string; display_name: string; resource_id: string; resource_name: string; role: string }
+type Permission = 'registration' | 'hall_admission'
+type PermissionChoice = Permission | 'both' | ''
+type Grant = { permissions?: Permission[]; id: string; kind: Resource['kind']; installation_id: string; display_name: string; resource_id: string; resource_name: string; role: string }
 type Overview = { resources: Resource[]; requests: AccessRequest[]; grants: Grant[] }
 type Installation = { id: string; display_name: string; revoked: boolean; contest_grants: number; badge_role: string | null; last_seen_at_ms: number }
+
+function grantedChoice(grant: Grant): PermissionChoice {
+  const rights = grant.permissions ?? ['registration']
+  if (rights.includes('registration')) return rights.includes('hall_admission') ? 'both' : 'registration'
+  return rights.includes('hall_admission') ? 'hall_admission' : ''
+}
+
+function permissions(choice: PermissionChoice): Permission[] {
+  return choice === 'both' ? ['registration', 'hall_admission'] : choice ? [choice] : []
+}
+
+function PermissionSelector({ value, onChange }: { value: PermissionChoice; onChange: (value: PermissionChoice) => void }) {
+  return <select data-draft aria-label={t('contestPermissions')} value={value} onChange={(event) => onChange(event.target.value as PermissionChoice)}>
+    <option value="" disabled>{t('selectContestPermissions')}</option>
+    <option value="registration">{t('permissionRegistration')}</option>
+    <option value="hall_admission">{t('permissionHallAdmission')}</option>
+    <option value="both">{t('permissionBoth')}</option>
+  </select>
+}
 
 function badgeRoleLabel(role: string) {
   return role === 'printer' ? t('badgePrinter') : t('badgeRegistrar')
@@ -22,6 +43,7 @@ export function AccessSetup({ csrfToken, scope = 'all', contestId, onDraftCleare
   const [code, setCode] = useState('')
   const [changingCode, setChangingCode] = useState(false)
   const [badgeRoles, setBadgeRoles] = useState<Record<string, 'registrar' | 'printer'>>({})
+  const [choices, setChoices] = useState<Record<string, PermissionChoice>>({})
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
 
@@ -73,6 +95,7 @@ export function AccessSetup({ csrfToken, scope = 'all', contestId, onDraftCleare
     try {
       await post(`/api/admin/access/requests/${request.id}/decision`, {
         kind: request.kind, decision,
+        ...(request.kind === 'contest' && decision === 'approved' ? { permissions: permissions(choices[request.id]) } : {}),
         ...(request.kind === 'badges' && decision === 'approved' ? { role: badgeRoles[request.id] ?? 'registrar' } : {}),
       })
       await refresh()
@@ -80,11 +103,22 @@ export function AccessSetup({ csrfToken, scope = 'all', contestId, onDraftCleare
     } catch { setError(t('accessDecisionFailed')) }
   }
 
-  async function changeGrant(grant: Grant, action: 'revoke' | 'promote_printer' | 'demote_registrar') {
+  async function changeGrant(grant: Grant, action: 'revoke' | 'promote_printer' | 'demote_registrar' | 'set_permissions') {
     if (action === 'revoke' && !window.confirm(t('accessRevokeConfirm', { name: grant.display_name, resource: grant.resource_name }))) return
     setError(''); setMessage('')
     try {
-      await post(`/api/admin/access/grants/${grant.id}/action`, { kind: grant.kind, action })
+      await post(`/api/admin/access/grants/${grant.id}/action`, {
+        kind: grant.kind, action,
+        ...(action === 'set_permissions' ? { permissions: permissions(choices[grant.id]) } : {}),
+      })
+      if (action === 'set_permissions') {
+        setChoices((current) => {
+          const next = { ...current }
+          delete next[grant.id]
+          return next
+        })
+        onDraftCleared?.()
+      }
       await refresh()
     } catch { setError(t('accessGrantFailed')) }
   }
@@ -149,12 +183,20 @@ export function AccessSetup({ csrfToken, scope = 'all', contestId, onDraftCleare
       {request.kind === 'badges' && <select data-draft aria-label={t('badgeAccessRole')} value={badgeRoles[request.id] ?? 'registrar'} onChange={(event) => setBadgeRoles({ ...badgeRoles, [request.id]: event.target.value as 'registrar' | 'printer' })}>
         <option value="registrar">{t('badgeRegistrar')}</option><option value="printer">{t('badgePrinter')}</option>
       </select>}
-      <button type="button" onClick={() => void decide(request, 'approved')}>{t('approve')}</button>
+      {request.kind === 'contest' && <PermissionSelector value={choices[request.id] ?? ''}
+        onChange={(choice) => setChoices({ ...choices, [request.id]: choice })} />}
+      <button type="button" disabled={request.kind === 'contest' && !choices[request.id]} onClick={() => void decide(request, 'approved')}>{t('approve')}</button>
       <button type="button" onClick={() => void decide(request, 'rejected')}>{t('reject')}</button>
     </li>)}</ul>
     <h3>{t('activeAccessGrants')}</h3>
     <ul>{grants.map((grant) => <li key={grant.id}>
-      {grant.display_name}{scope === 'badges' ? ` · ${t('badgeAccessRole')}: ${badgeRoleLabel(grant.role)}` : scope === 'all' ? ` — ${grant.resource_name} (${grant.kind === 'badges' ? badgeRoleLabel(grant.role) : grant.role})` : ''}
+      {grant.display_name}{scope === 'badges' ? ` · ${t('badgeAccessRole')}: ${badgeRoleLabel(grant.role)}` : scope === 'all' ? ` — ${grant.resource_name}${grant.kind === 'badges' ? ` (${badgeRoleLabel(grant.role)})` : ''}` : ''}
+      {grant.kind === 'contest' && <>
+        <PermissionSelector value={choices[grant.id] ?? grantedChoice(grant)}
+          onChange={(choice) => setChoices({ ...choices, [grant.id]: choice })} />
+        <button type="button" disabled={!choices[grant.id] || choices[grant.id] === grantedChoice(grant)}
+          onClick={() => void changeGrant(grant, 'set_permissions')}>{t('savePermissions')}</button>
+      </>}
       {grant.kind === 'badges' && grant.role === 'registrar' && <button type="button" onClick={() => void changeGrant(grant, 'promote_printer')}>{t('promotePrinter')}</button>}
       {grant.kind === 'badges' && grant.role === 'printer' && <button type="button" onClick={() => void changeGrant(grant, 'demote_registrar')}>{t('demoteRegistrar')}</button>}
       <button type="button" onClick={() => void changeGrant(grant, 'revoke')}>{t('revokeGrant')}</button>

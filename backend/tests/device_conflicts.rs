@@ -181,6 +181,8 @@ async fn conflict_snapshots_resolution_and_team_queue_isolation() {
     assert_eq!(third.reason.as_deref(), Some("team_conflict_unresolved"));
     assert_eq!(third.conflict_id, None);
     let app = icpc_check_in_backend::app(pool.clone());
+    sqlx::query("UPDATE contest_access_grants SET permissions=ARRAY['hall_admission'] WHERE installation_id=$1")
+        .bind(second).execute(&pool).await.unwrap();
     let detail_response = app
         .clone()
         .oneshot(
@@ -205,6 +207,40 @@ async fn conflict_snapshots_resolution_and_team_queue_isolation() {
         detail_json["source_context"]["slots"],
         json!(["Ada Mercer", null, null])
     );
+    let forbidden = ResolutionRequest {
+        operation_id: Uuid::new_v4(),
+        installation_id: Some(second),
+        expected_current_version: 1,
+        chosen_snapshot: snapshot(1, "Second note"),
+    };
+    for suffix in ["", "/resolve"] {
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/api/contests/{contest}/conflicts/{conflict_id}{suffix}"
+                ))
+                .header("Authorization", format!("Bearer {}", secret(second)))
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::to_string(&forbidden).unwrap()))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_slice(&to_bytes(denied.into_body(), 100_000).await.unwrap()).unwrap();
+        assert_eq!(result["reason"], "permission_denied");
+    }
+    assert!(
+        registration_conflicts::detail(&pool, conflict_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolved_at
+            .is_none()
+    );
+    sqlx::query("UPDATE contest_access_grants SET permissions=ARRAY['registration','hall_admission'] WHERE installation_id=$1")
+        .bind(second).execute(&pool).await.unwrap();
     let stale_resolution = ResolutionRequest {
         operation_id: Uuid::new_v4(),
         installation_id: Some(second),
