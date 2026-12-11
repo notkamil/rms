@@ -210,6 +210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             let id: String = row.get("spreadsheet_id");
                             let kind: String = row.get("kind");
                             if kind == "checkin" && checkin_workers.insert(id.clone()) {
+                                tokio::spawn(icpc_check_in_backend::event_export::run_worker(pool.clone(), id.clone(), path.clone()));
                                 tokio::spawn(icpc_check_in_backend::checkin_outbox::run_worker(pool.clone(), id, path.clone()));
                             } else if kind == "badges" && badge_workers.insert(id.clone()) {
                                 tokio::spawn(icpc_check_in_backend::badge_outbox::run_worker(pool.clone(), id, path.clone()));
@@ -225,6 +226,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         env::var("CHECKIN_TEST_SPREADSHEET_ID"),
         env::var("GOOGLE_SERVICE_ACCOUNT_FILE"),
     ) {
+        tokio::spawn(icpc_check_in_backend::event_export::run_worker(
+            pool.clone(),
+            allowed_id.clone(),
+            credential_path.clone(),
+        ));
         tokio::spawn(icpc_check_in_backend::checkin_outbox::run_worker(
             pool.clone(),
             allowed_id,

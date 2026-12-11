@@ -32,7 +32,19 @@ pub async fn append(
     tx: &mut Transaction<'_, Postgres>,
     event: NewEvent<'_>,
 ) -> Result<AppendedEvent, String> {
-    append_at(tx, event, None).await
+    let (contest_id, team_id) = (event.contest_id, event.team_id);
+    let export = matches!(
+        event.kind,
+        "admission.marked"
+            | "admission.cancelled"
+            | "disqualification.applied"
+            | "disqualification.lifted"
+    );
+    let appended = append_at(tx, event, None).await?;
+    if export {
+        crate::event_export::enqueue(tx, contest_id, team_id, appended.sequence).await?;
+    }
+    Ok(appended)
 }
 
 async fn append_at(

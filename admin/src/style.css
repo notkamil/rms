@@ -200,6 +200,11 @@ li { margin: 0.5rem 0; }
 .settings-general h2 { margin: 0 0 0.4rem; font-size: 1.15rem; }
 .settings-general p { margin: 0 0 0.8rem; color: #617087; }
 .settings-general form { margin: 0; }
+.settings-general.event-export { max-width: 54rem; overflow-wrap: anywhere; }
+.event-export article { margin-top: 1rem; padding-top: 0.5rem; border-top: 1px solid var(--border-subtle); }
+.event-export article h3 { margin: 0.3rem 0 0.6rem; }
+.event-export table { table-layout: fixed; width: 100%; min-width: 32rem; margin-bottom: 0.5rem; }
+.event-export td, .event-export th { white-space: pre-wrap; vertical-align: top; }
 .settings-overview h2 { margin: 1.15rem 0 0.55rem; font-size: 1.08rem; }
 .settings-overview > p { margin: 0.55rem 0; }
 .settings-health-row, .settings-summary-row, .settings-account-row, .settings-installation-row {

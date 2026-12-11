@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { t, type MessageKey } from './i18n'
+import { EventExportDelivery, type Delivery } from './EventExportDelivery'
 
 const fields = {
   HALL_ADMITTED: 'eventExportAdmission',
@@ -24,6 +25,7 @@ const messages = {
 } as const
 
 type Field = keyof typeof fields
+type Columns = Partial<Record<Field, string>>
 type Preview = {
   sheet: { title: string; gid: number; spreadsheet_id: string }
   checkin: Record<string, string | string[] | null>
@@ -55,8 +57,8 @@ function PreviewDetails({ preview }: { preview: Preview }) {
   </div>
 }
 
-function Setup({ contestId, csrfToken, onDraftCleared }: Props) {
-  const [columns, setColumns] = useState<Partial<Record<Field, string>>>({})
+function Setup({ contestId, csrfToken, onDraftCleared, onEnabled }: Props & { onEnabled: (status: Delivery) => void }) {
+  const [columns, setColumns] = useState<Columns>({})
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -70,6 +72,29 @@ function Setup({ contestId, csrfToken, onDraftCleared }: Props) {
     setColumns(next)
     setPreview(null)
     setError('')
+  }
+
+  async function apply() {
+    if (busy || !preview || preview.problems.length || !window.confirm(t('eventExportConfirm', { sheet: preview.sheet.title }))) return
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/admin/contests/${contestId}/event-export/apply`, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ columns, digest: preview.digest }),
+      })
+      if (response.status === 409) {
+        setPreview(null)
+        setError(t('eventExportChanged'))
+      } else if (response.ok) {
+        const result = await response.json() as { columns: Record<string, string> }
+        onEnabled({ columns: result.columns, pending: preview.team_count, paused: [], blocked: false })
+      } else throw new Error(`HTTP ${response.status}`)
+    } catch {
+      setPreview(null)
+      setError(t('eventExportApplyFailed'))
+    } finally { setBusy(false) }
   }
 
   async function review(event: FormEvent) {
@@ -109,18 +134,48 @@ function Setup({ contestId, csrfToken, onDraftCleared }: Props) {
     {error && <div role="alert" className="error">{error}</div>}
     <div>
       <button type="submit" disabled={busy || !valid}>{t(busy ? 'eventExportLoading' : 'eventExportPreview')}</button>
-      <button type="button" onClick={onDraftCleared}>{t('cancel')}</button>
+      <button type="button" disabled={busy && !!preview} onClick={onDraftCleared}>{t('cancel')}</button>
     </div>
     {preview && <PreviewDetails preview={preview} />}
+    {preview && !preview.problems.length && <button type="button" disabled={busy} onClick={() => void apply()}>
+      {t('eventExportEnable')}
+    </button>}
   </form>
 }
 
 export function EventExport(props: Props) {
   const [open, setOpen] = useState(false)
-  return <section className="settings-general" aria-label={t('eventExportTitle')}>
+  const [enabled, setEnabled] = useState<Delivery | null>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    void fetch(`/api/admin/contests/${props.contestId}/event-export`, { cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const status = await response.json() as Delivery | { columns: null }
+        if (active) setEnabled(status.columns === null ? null : status)
+      })
+      .catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [props.contestId])
+
+  function close() {
+    setOpen(false)
+    props.onDraftCleared()
+  }
+
+  return <section className="settings-general event-export" aria-label={t('eventExportTitle')}>
     <h2>{t('eventExportTitle')}</h2>
-    <p>{t('eventExportOff')}</p>
-    {open ? <Setup {...props} onDraftCleared={() => { setOpen(false); props.onDraftCleared() }} />
-      : <button type="button" onClick={() => setOpen(true)}>{t('eventExportSetup')}</button>}
+    {failed && <p className="error">{t('eventExportStatusFailed')}</p>}
+    {enabled && <>
+      <p>{t('eventExportEnabled')}</p>
+      <ul>{(Object.keys(enabled.columns) as Field[]).map((field) => <li key={field}>{t(fields[field])} — {enabled.columns[field]}</li>)}</ul>
+      <EventExportDelivery contestId={props.contestId} csrfToken={props.csrfToken} initial={enabled} />
+    </>}
+    {enabled === null && <>
+      <p>{t('eventExportOff')}</p>
+      {open ? <Setup {...props} onDraftCleared={close} onEnabled={(status) => { setEnabled(status); close() }} />
+        : <button type="button" onClick={() => setOpen(true)}>{t('eventExportSetup')}</button>}
+    </>}
   </section>
 }

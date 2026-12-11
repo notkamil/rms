@@ -7,12 +7,37 @@ use serde_json::{Value, json};
 use crate::{sheets, sheets_pacing};
 
 pub trait EventSheets: Send + Sync {
+    fn write<'a>(&'a self, id: &'a str, requests: Vec<Value>) -> BoxFuture<'a, Result<(), String>>;
     fn read<'a>(&'a self, id: &'a str, gid: i64) -> BoxFuture<'a, Result<Grid, String>>;
 }
 
 pub(super) struct GoogleSheets<'a>(pub &'a str);
 
 impl EventSheets for GoogleSheets<'_> {
+    fn write<'a>(&'a self, id: &'a str, requests: Vec<Value>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let (client, token) =
+                sheets::google_token(self.0, "https://www.googleapis.com/auth/spreadsheets")
+                    .await?;
+            let url = format!("https://sheets.googleapis.com/v4/spreadsheets/{id}:batchUpdate");
+            let request = client
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({"requests":requests}));
+            let response = sheets_pacing::send(
+                request,
+                id,
+                sheets_pacing::Kind::Write,
+                "Event export write",
+            )
+            .await?;
+            if !response.status().is_success() {
+                return Err(format!("Sheets update returned {}", response.status()));
+            }
+            Ok(())
+        })
+    }
+
     fn read<'a>(&'a self, id: &'a str, gid: i64) -> BoxFuture<'a, Result<Grid, String>> {
         Box::pin(async move {
             let (client, token) = sheets::google_token(
@@ -142,4 +167,16 @@ impl Grid {
             merges,
         })
     }
+}
+
+// Update a single typed value. A missing value with this field mask clears the
+// cell without affecting formatting, validation, notes or adjacent columns.
+pub(super) fn update(gid: i64, row: usize, column: usize, value: &Value) -> Value {
+    let cell = if value.is_null() {
+        json!({})
+    } else {
+        json!({"userEnteredValue":value})
+    };
+    json!({"updateCells":{"start":{"sheetId":gid,"rowIndex":row,"columnIndex":column},
+        "rows":[{"values":[cell]}],"fields":"userEnteredValue"}})
 }

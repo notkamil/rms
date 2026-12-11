@@ -1,5 +1,9 @@
 //! Optional event columns on the contest's CHECK-IN tab.
+mod delivery;
 mod grid;
+pub use delivery::{reconcile, run_worker};
+mod recovery;
+mod setup;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -11,11 +15,11 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -57,7 +61,7 @@ struct Binding {
 }
 
 impl Binding {
-    async fn load(pool: &PgPool, contest: Uuid) -> Result<Self, StatusCode> {
+    async fn load(pool: &mut PgConnection, contest: Uuid) -> Result<Self, StatusCode> {
         sqlx::query_as("SELECT b.contest_id, b.spreadsheet_id, b.spreadsheet_url, b.sheet_gid,
             b.source_sheet_gid, b.header_row, b.mapping_version, b.column_mapping,
             ARRAY(SELECT number::text FROM teams WHERE contest_id = b.contest_id ORDER BY number) AS teams
@@ -88,6 +92,8 @@ struct Sheet<'a> {
 
 #[derive(Serialize)]
 struct Column<'a> {
+    #[serde(skip)]
+    index: usize,
     field: Field,
     header: &'a str,
     column: String,
@@ -218,6 +224,7 @@ fn plan<'a>(binding: &'a Binding, grid: &'a Grid, proposal: &'a Proposal) -> Pre
             next += 1;
         }
         columns.push(Column {
+            index: destination,
             field,
             header: name,
             column,
@@ -227,7 +234,7 @@ fn plan<'a>(binding: &'a Binding, grid: &'a Grid, proposal: &'a Proposal) -> Pre
     if next > 702 || grid.column_count > 702 {
         report("too_wide", "ZZ");
     }
-    let bytes = serde_json::to_vec(&(binding, grid, proposal)).expect("serializable sheet preview");
+
     Preview {
         sheet: Sheet {
             spreadsheet_id: &binding.spreadsheet_id,
@@ -238,15 +245,28 @@ fn plan<'a>(binding: &'a Binding, grid: &'a Grid, proposal: &'a Proposal) -> Pre
         team_count: binding.teams.len(),
         columns,
         problems,
-        digest: format!("{:x}", Sha256::digest(bytes)),
+        digest: digest(&(binding, grid, proposal)),
     }
 }
 
 pub(crate) fn router() -> Router<AuthState> {
-    Router::new().route(
-        "/api/admin/contests/{id}/event-export/preview",
-        post(preview),
-    )
+    Router::new()
+        .route(
+            "/api/admin/contests/{id}/event-export",
+            get(recovery::status),
+        )
+        .route(
+            "/api/admin/contests/{id}/event-export/{team}/restore",
+            post(recovery::restore),
+        )
+        .route(
+            "/api/admin/contests/{id}/event-export/apply",
+            post(setup::apply),
+        )
+        .route(
+            "/api/admin/contests/{id}/event-export/preview",
+            post(preview),
+        )
 }
 
 async fn preview(
@@ -260,7 +280,15 @@ async fn preview(
     if proposal.columns.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let binding = Binding::load(&state.pool, contest).await?;
+    let binding = Binding::load(
+        &mut *state
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        contest,
+    )
+    .await?;
     let google = grid::GoogleSheets(binding.credential(&state)?);
     let sheets: &dyn EventSheets = adapter
         .as_ref()
@@ -274,4 +302,27 @@ async fn preview(
         Json(plan(&binding, &grid, &proposal)),
     )
         .into_response())
+}
+
+fn digest(value: &impl Serialize) -> String {
+    let bytes = serde_json::to_vec(value).expect("serializable export data");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub async fn enqueue(
+    tx: &mut Transaction<'_, Postgres>,
+    contest: Uuid,
+    team: Uuid,
+    sequence: i64,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE event_export_outbox SET desired_sequence=$3 WHERE contest_id=$1 AND team_id=$2",
+    )
+    .bind(contest)
+    .bind(team)
+    .bind(sequence)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
