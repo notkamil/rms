@@ -66,8 +66,10 @@ pub fn format_iso(utc: &str, minutes: i32) -> Result<String, String> {
         "[day].[month].[year repr:last_two] [hour]:[minute]:[second]",
     )
     .map_err(|_| "Invalid display time pattern")?;
+    // The final accepted UTC millisecond can fall in local year 10000.
     let local = instant
-        .to_offset(offset)
+        .checked_to_offset(offset)
+        .ok_or("Local display time out of range")?
         .format(&pattern)
         .map_err(|_| "Display time format failed")?;
     Ok(format!("{local} {}", label(minutes)))
@@ -580,6 +582,22 @@ mod tests {
             3,
             3
         ));
+    }
+
+    #[test]
+    fn latest_admission_instant_can_roll_into_year_10000_at_every_display_offset() {
+        let latest = "9999-12-31T23:59:59.999Z";
+        for minutes in (-720..=840).step_by(15) {
+            let shown = format_iso(latest, minutes).unwrap();
+            let date = if minutes > 0 { "01.01.00" } else { "31.12.99" };
+            assert!(shown.starts_with(date), "{minutes}: {shown}");
+        }
+        assert_eq!(format_iso(latest, 180).unwrap(), "01.01.00 02:59:59 UTC+3");
+        assert_eq!(format_iso(latest, 840).unwrap(), "01.01.00 13:59:59 UTC+14");
+        assert_eq!(
+            format_iso(latest, -720).unwrap(),
+            "31.12.99 11:59:59 UTC-12"
+        );
     }
 
     #[test]
