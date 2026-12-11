@@ -106,6 +106,14 @@ fn internal(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+#[derive(sqlx::FromRow)]
+struct PriorReceipt {
+    request_hash: String,
+    response_payload: Value,
+    eligible: bool,
+    offline_response: Option<Value>,
+}
+
 async fn execute(pool: &PgPool, contest: Uuid, team: Uuid, actor: Actor, action: Action) -> Reply {
     let event_kind = match action.kind.as_str() {
         "admission.mark" => "admission.marked",
@@ -131,19 +139,30 @@ async fn execute(pool: &PgPool, contest: Uuid, team: Uuid, actor: Actor, action:
         .await
         .map_err(internal)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    if let Some((saved, receipt)) = sqlx::query_as::<_, (String, Value)>(
-        "SELECT request_hash,response_payload FROM client_operations WHERE operation_id=$1",
+    let previous = sqlx::query_as::<_, PriorReceipt>(
+        "SELECT c.request_hash, c.response_payload, o.response_payload AS offline_response,
+                o.operation_id IS NOT NULL AS eligible
+         FROM client_operations c
+         LEFT JOIN admission_offline_receipts o USING (operation_id)
+         WHERE c.operation_id=$1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(internal)?
-    {
-        return reply(if hash == saved {
-            receipt
-        } else {
-            rejected(id, "operation_id_reused")
-        });
+    .map_err(internal)?;
+    let followup = previous.is_some();
+    if let Some(previous) = previous {
+        if previous.request_hash != hash {
+            return reply(rejected(id, "operation_id_reused"));
+        }
+        if !action.offline_passage || !previous.eligible {
+            return reply(previous.response_payload);
+        }
+        if let Some(receipt) = previous.offline_response {
+            return reply(receipt);
+        }
+        // A physical passage was confirmed after the online decision. Check
+        // current grants and team state exactly as for an initial offline mark.
     }
     let queued: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operation_intake WHERE operation_id=$1)")
@@ -193,7 +212,22 @@ async fn execute(pool: &PgPool, contest: Uuid, team: Uuid, actor: Actor, action:
             ("rejected", receipt)
         }
     };
-    let inserted = sqlx::query(
+    if followup {
+        sqlx::query(
+            "UPDATE admission_offline_receipts SET response_payload=$2, received_at=now()
+             WHERE operation_id=$1 AND response_payload IS NULL RETURNING operation_id",
+        )
+        .bind(id)
+        .bind(&receipt)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    } else {
+        let mut request_payload = json!(action);
+        if action.kind == "admission.mark" {
+            request_payload["offline_passage"] = json!(action.offline_passage);
+        }
+        let inserted = sqlx::query(
         "INSERT INTO client_operations (operation_id, installation_id, actor_admin_id, contest_id,
             team_id, kind, request_hash, request_payload, outcome, response_payload)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (operation_id) DO NOTHING",
@@ -205,16 +239,29 @@ async fn execute(pool: &PgPool, contest: Uuid, team: Uuid, actor: Actor, action:
     .bind(team)
     .bind(&action.kind)
     .bind(hash)
-    .bind(json!(action))
+    .bind(request_payload)
     .bind(outcome)
     .bind(&receipt)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    // Identical submissions are serialized by the same team row. A race on
-    // another team can only be a different operation reusing this ID.
-    if inserted.rows_affected() == 0 {
-        return reply(rejected(id, "operation_id_reused"));
+        // Identical submissions are serialized by the same team row. A race on
+        // another team can only be a different operation reusing this ID.
+        if inserted.rows_affected() == 0 {
+            return reply(rejected(id, "operation_id_reused"));
+        }
+
+        if actor.installation_id().is_some()
+            && action.kind == "admission.mark"
+            && !action.offline_passage
+            && state.allows_followup(&action, &decision)
+        {
+            sqlx::query("INSERT INTO admission_offline_receipts (operation_id) VALUES ($1)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
     }
     if let Ok(payload) = decision {
         team_events::append(
@@ -233,20 +280,33 @@ async fn execute(pool: &PgPool, contest: Uuid, team: Uuid, actor: Actor, action:
         .await
         .map_err(internal)?;
     }
-    notify(&mut tx, id).await.map_err(internal)?;
+    // The original sync entry and service history stay attached to the online
+    // rejection. Only a newly recorded fact needs another sync notification.
+    if !followup || outcome == "accepted" {
+        notify(&mut tx, id, followup, outcome)
+            .await
+            .map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
     reply(receipt)
 }
 
-async fn notify(tx: &mut Transaction<'_, Postgres>, operation: Uuid) -> Result<(), sqlx::Error> {
+async fn notify(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    followup: bool,
+    outcome: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH tick AS (
         UPDATE change_feed_clock SET position=position+1 WHERE singleton RETURNING position
     ) INSERT INTO change_events (position,contest_id,team_id,operation_id,outcome,event_kind)
-      SELECT position,contest_id,team_id,operation_id,outcome,kind
+      SELECT position,contest_id,team_id,CASE WHEN NOT $2 THEN operation_id END,$3,kind
       FROM tick CROSS JOIN client_operations WHERE operation_id=$1",
     )
     .bind(operation)
+    .bind(followup)
+    .bind(outcome)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -289,6 +349,18 @@ async fn load_state(
 }
 
 impl ActionState {
+    fn allows_followup(&self, action: &Action, decision: &Result<Value, &str>) -> bool {
+        match decision {
+            Err("team_disqualified") => !self.saw_ban && self.disqualification_id.is_some(),
+            // A future or negative sequence is also stale, but is never an
+            // admission that predates a cancellation.
+            Err("stale_team_state") => {
+                (0..self.cancellation_sequence).contains(&action.observed_sequence)
+            }
+            _ => false,
+        }
+    }
+
     fn decide(&self, action: &Action, actor: Actor) -> Result<Value, &'static str> {
         if !(0..=self.last_sequence).contains(&action.observed_sequence) {
             return Err("stale_team_state");

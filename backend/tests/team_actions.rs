@@ -397,15 +397,46 @@ async fn an_offline_fact_only_overrides_an_unseen_disqualification() {
         "team_disqualified"
     );
     let mut online = mark(0, true, false);
+    online["occurred_at_ms"] = json!(1234);
+    let before = change_feed::position(&f.pool).await.unwrap();
     let rejected = f.action("1", &online, 422).await;
     assert_eq!(rejected["reason"], "team_disqualified");
-    online["offline_passage"] = json!(true);
+    // The server responded, but neither response reached the phone. The
+    // volunteer then confirmed an actual passage and delivery raced a retry.
     assert_eq!(f.action("1", &online, 422).await, rejected);
-    let mut offline = mark(0, true, false);
+    let mut offline = online.clone();
     offline["offline_passage"] = json!(true);
-    offline["occurred_at_ms"] = json!(1234);
-    let receipt = f.action("1", &offline, 200).await;
+    let (receipt, retry) = tokio::join!(f.action("1", &offline, 200), f.action("1", &offline, 200));
+    assert_eq!(receipt, retry);
     assert_eq!(receipt["sequence"], 2);
+    assert_eq!(f.action("1", &online, 422).await, rejected);
+    let feed = change_feed::page(&f.pool, f.contest, before, 100)
+        .await
+        .unwrap();
+    assert_eq!(feed.events.len(), 2);
+    assert_eq!(feed.events[0].outcome, "rejected");
+    assert_eq!(
+        feed.events[0].operation_id.unwrap().to_string(),
+        online["operation_id"]
+    );
+    assert_eq!(feed.events[1].kind, "admission.mark");
+    assert_eq!(feed.events[1].outcome, "accepted");
+    assert!(feed.events[1].operation_id.is_none());
+    assert_eq!(f.dashboard().await["admitted_teams"], 1);
+    let history = f.state().await["history"].as_array().unwrap().clone();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e["kind"] == "admission.marked")
+            .count(),
+        1
+    );
+    let original = history
+        .iter()
+        .find(|e| e["id"] == online["operation_id"])
+        .unwrap();
+    assert_eq!(original["source"], "service");
+    assert_eq!(original["after_state"], rejected);
     let position = change_feed::position(&f.pool).await.unwrap();
     assert_eq!(f.action("1", &offline, 200).await, receipt);
     f.assert_incident(true).await;
@@ -532,16 +563,17 @@ async fn cancellation_clears_all_marks_and_late_offline_facts_never_replace_a_ne
     assert_eq!(state["history"][3]["actor_name"], "admin:legacy");
     assert_eq!(state["history"][3]["reason"], "Wrong team");
     assert_eq!(state["history"][3]["kind"], "admission.cancelled");
-    assert_eq!(
-        f.action("1", &mark(1, false, false), 409).await["reason"],
-        "stale_team_state"
-    );
-    let mut late = mark(1, false, false);
+    let mut online = mark(1, false, false);
+    online["occurred_at_ms"] = json!(1_999_999_999_999_i64);
+    let denied = f.action("1", &online, 409).await;
+    assert_eq!(denied["reason"], "stale_team_state");
+    let mut late = online.clone();
     late["offline_passage"] = json!(true);
-    late["occurred_at_ms"] = json!(1_999_999_999_999_i64);
     let late_receipt = f.action("1", &late, 200).await;
     assert_eq!(late_receipt["late"], true);
     assert_eq!(late_receipt, f.action("1", &late, 200).await);
+    assert_eq!(denied, f.action("1", &online, 409).await);
+    assert_eq!(f.dashboard().await["admitted_teams"], 0);
     let card = f.state().await;
     assert_eq!(card["history"][4]["late"], true);
     assert_eq!(card["last_sequence"], 5);
@@ -802,4 +834,75 @@ async fn dashboard_counts_match_current_team_membership_after_repeats_cancellati
     assert_eq!(stats["admitted_teams"], 108);
     assert_eq!(stats["admitted_not_registered"], 1);
     assert_eq!(stats["registered_not_admitted"], 9);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 17"]
+async fn offline_followup_revalidates_identity_rights_and_confirmations_once() {
+    let f = Fixture::new().await;
+    f.enable().await;
+    let mut future = mark(1, true, false);
+    let invalid = f.action("1", &future, 409).await;
+    f.action(
+        "admin",
+        &decision("disqualification.apply", 0, "Suspended"),
+        200,
+    )
+    .await;
+    let mut known = mark(1, true, false);
+    let known_denial = f.action("1", &known, 422).await;
+    known["offline_passage"] = json!(true);
+    assert_eq!(f.action("1", &known, 422).await, known_denial);
+    let online = mark(0, true, false);
+    let rejected = f.action("1", &online, 422).await;
+    let mut offline = online.clone();
+    offline["offline_passage"] = json!(true);
+    let mut altered = offline.clone();
+    altered["occurred_at_ms"] = json!(10);
+    assert_eq!(
+        f.action("1", &altered, 409).await["reason"],
+        "operation_id_reused"
+    );
+    f.privileges("2222", &["hall_admission"]).await;
+    assert_eq!(
+        f.action("2", &offline, 409).await["reason"],
+        "operation_id_reused"
+    );
+    f.privileges("1111", &["registration"]).await;
+    let denied = f.action("1", &offline, 403).await;
+    assert_eq!(denied["reason"], "hall_admission_permission_required");
+    f.privileges("1111", &["registration", "hall_admission"])
+        .await;
+    assert_eq!(f.action("1", &offline, 403).await, denied);
+    assert_eq!(f.action("1", &online, 422).await, rejected);
+    let mut missing = mark(0, false, false);
+    assert_eq!(
+        f.action("1", &missing, 422).await["reason"],
+        "team_disqualified"
+    );
+    missing["offline_passage"] = json!(true);
+    let unconfirmed = f.action("1", &missing, 422).await;
+    assert_eq!(unconfirmed["reason"], "confirm_unregistered_required");
+    f.action(
+        "admin",
+        &decision("disqualification.lift", 1, "Appeal"),
+        200,
+    )
+    .await;
+    f.request(
+        &format!("{}/registrations", f.root()),
+        "1",
+        Some(&f.registration()),
+        200,
+    )
+    .await;
+    assert_eq!(f.action("1", &missing, 422).await, unconfirmed);
+    assert_eq!(f.action("1", &known, 422).await, known_denial);
+    f.action("1", &mark(3, false, false), 200).await;
+    f.action("admin", &decision("admission.cancel", 4, "Mistake"), 200)
+        .await;
+    future["offline_passage"] = json!(true);
+    assert_eq!(f.action("1", &future, 409).await, invalid);
+    assert_eq!(f.state().await["last_sequence"], 5);
+    f.assert_incident(false).await;
 }
