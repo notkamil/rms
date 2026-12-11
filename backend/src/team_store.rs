@@ -222,15 +222,22 @@ pub async fn snapshot(
     pool: &PgPool,
     contest_id: Uuid,
 ) -> Result<Option<ContestSnapshot>, sqlx::Error> {
+    snapshot_on(&mut *pool.acquire().await?, contest_id).await
+}
+
+pub(crate) async fn snapshot_on(
+    connection: &mut sqlx::PgConnection,
+    contest_id: Uuid,
+) -> Result<Option<ContestSnapshot>, sqlx::Error> {
     let contest = sqlx::query("SELECT name, badge_sheet_id IS NOT NULL AND replacement_badge_category IS NOT NULL AS automatic_badges_configured FROM contests WHERE id = $1")
         .bind(contest_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection)
         .await?;
     let Some(contest) = contest else {
         return Ok(None);
     };
     let rows = sqlx::query("SELECT t.id, t.number, t.univ, t.name, t.organizer_comment, t.source_revision, r.id AS registration_id, r.version AS registration_version, r.free_comment, o.state AS sheets_state, s.slot_no, s.original_name FROM teams t LEFT JOIN registrations r ON r.team_id = t.id LEFT JOIN sheets_outbox o ON o.team_id = t.id LEFT JOIN team_slots s ON s.team_id = t.id WHERE t.contest_id = $1 ORDER BY t.number, s.slot_no")
-        .bind(contest_id).fetch_all(pool).await?;
+        .bind(contest_id).fetch_all(&mut *connection).await?;
     let mut teams: Vec<TeamSnapshot> = Vec::new();
     for row in rows {
         let id: Uuid = row.get("id");
@@ -264,7 +271,7 @@ pub async fn snapshot(
         .map(|(index, team)| (team.id, index))
         .collect();
     let change_rows = sqlx::query("SELECT t.id AS team_id, pc.slot_no, pc.kind, pc.original_name_snapshot, pc.absence_reason_text, pc.replacement_reason_text, pc.replacement_name, pc.replacement_surname FROM participant_changes pc JOIN registrations r ON r.id = pc.registration_id JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1 AND pc.active ORDER BY t.number, pc.slot_no")
-        .bind(contest_id).fetch_all(pool).await?;
+        .bind(contest_id).fetch_all(&mut *connection).await?;
     for row in change_rows {
         let team_id: Uuid = row.get("team_id");
         let kind: String = row.get("kind");
@@ -281,7 +288,7 @@ pub async fn snapshot(
             });
     }
     let received_rows = sqlx::query("SELECT t.id AS team_id, mt.key FROM registration_materials rm JOIN registrations r ON r.id = rm.registration_id JOIN teams t ON t.id = r.team_id JOIN material_types mt ON mt.id = rm.material_type_id WHERE t.contest_id = $1 AND rm.received ORDER BY mt.sort_order, mt.key")
-        .bind(contest_id).fetch_all(pool).await?;
+        .bind(contest_id).fetch_all(&mut *connection).await?;
     for row in received_rows {
         let team_id: Uuid = row.get("team_id");
         teams[indices[&team_id]]
@@ -292,7 +299,7 @@ pub async fn snapshot(
         "SELECT key, is_enabled FROM material_types WHERE contest_id = $1 ORDER BY sort_order, key",
     )
     .bind(contest_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await?
     .into_iter()
     .map(|row| {

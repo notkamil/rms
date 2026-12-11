@@ -5,22 +5,29 @@ import { TeamEditor } from './TeamEditor'
 import { autoComment } from './teamSummary'
 import { t } from './i18n'
 import type { Team, TeamSnapshot } from './teamTypes'
-type Filter = 'all' | 'registered' | 'remaining'
+import { parseTeamFilters, teamUrl, type TeamFilters } from './teamFilters'
 
 function status(team: Team) {
   if (!team.registration_id) return t('teamsNotRegistered')
   return team.free_comment.trim() || team.participant_changes.length ? t('teamsRegisteredWithComment') : t('teamsRegistered')
 }
 
-export function Teams({ contestId, selectedTeamId, editing = false, displayOffsetMinutes, csrfToken, onDraftCleared }: {
-  contestId: string; selectedTeamId?: string; editing?: boolean; displayOffsetMinutes: number
+export function Teams({ contestId, teamQuery = '', selectedTeamId, editing = false, displayOffsetMinutes, csrfToken, onDraftCleared }: {
+  contestId: string; teamQuery?: string; selectedTeamId?: string; editing?: boolean; displayOffsetMinutes: number
   csrfToken?: string; onDraftCleared?: () => void
 }) {
   const [snapshot, setSnapshot] = useState<TeamSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
-  const [filter, setFilter] = useState<Filter>('all')
+  const [filters, setFilters] = useState(() => parseTeamFilters(teamQuery))
+  useEffect(() => { setFilters(parseTeamFilters(teamQuery)) }, [teamQuery])
+
+  function changeFilters(change: TeamFilters) {
+    const next = { ...filters, ...change }
+    setFilters(next)
+    window.location.hash = teamUrl(contestId, next)
+  }
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [historyUpdatedAt, setHistoryUpdatedAt] = useState<{ teamId: string; value: number | null } | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -81,15 +88,18 @@ export function Teams({ contestId, selectedTeamId, editing = false, displayOffse
   const teams = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase()
     return (snapshot?.teams ?? []).filter((team) => {
-      if (filter === 'registered' && !team.registration_id) return false
-      if (filter === 'remaining' && team.registration_id) return false
+      const flags = snapshot?.team_states?.[team.id]
+      if (filters.registered !== undefined && Boolean(team.registration_id) !== filters.registered) return false
+      if (filters.admitted !== undefined && flags?.admitted !== filters.admitted) return false
+      if (filters.disqualified !== undefined && flags?.disqualified !== filters.disqualified) return false
+      if (filters.violation && !flags?.has_violation) return false
       const fields = [team.number, team.name, team.univ, ...team.slots,
         ...team.participant_changes.flatMap((change) => [change.replacement_name, change.replacement_surname])]
       return !needle || fields.some((field) => field?.toLocaleLowerCase().includes(needle))
     })
-  }, [snapshot, search, filter])
+  }, [snapshot, search, filters])
 
-  const listUrl = `#/contests/${encodeURIComponent(contestId)}/teams`
+  const listUrl = teamUrl(contestId, filters)
   const selected = snapshot?.teams.find((team) => team.id === selectedTeamId)
   const savedTeam = selected && saveNotice?.teamId === selected.id
     && (selected.registration_version ?? 0) <= saveNotice.version
@@ -123,11 +133,11 @@ export function Teams({ contestId, selectedTeamId, editing = false, displayOffse
     {toolbar}
     {error && <p role="alert" className="error">{t('overviewRefreshFailed')}</p>}
     <TeamEditor key={selected.id} contestId={contestId} team={selected} materialTypes={snapshot.material_types}
-      csrfToken={csrfToken ?? ''} onDraftCleared={onDraftCleared} onConflict={() => void refresh(true)} onSaved={(version) => {
+      detailUrl={teamUrl(contestId, filters, selected.id)} csrfToken={csrfToken ?? ''} onDraftCleared={onDraftCleared} onConflict={() => void refresh(true)} onSaved={(version) => {
         setSaveNotice({ teamId: selected.id, version })
         onDraftCleared?.()
         void refresh(true)
-        window.location.hash = `${listUrl}/${encodeURIComponent(selected.id)}`
+        window.location.hash = teamUrl(contestId, filters, selected.id)
       }} />
   </section>
 
@@ -136,7 +146,7 @@ export function Teams({ contestId, selectedTeamId, editing = false, displayOffse
     {error && <p role="alert" className="error">{t('overviewRefreshFailed')}</p>}
     {saveNoticeText && <p role="status" className="team-save-notice">{saveNoticeText}</p>}
     <a href={listUrl}>← {t('teamsTitle')}</a>
-    <a className="team-edit-link" href={`${listUrl}/${encodeURIComponent(selected.id)}/edit`}>{t(selected.registration_id ? 'teamEdit' : 'teamRegister')}</a>
+    <a className="team-edit-link" href={teamUrl(contestId, filters, selected.id, true)}>{t(selected.registration_id ? 'teamEdit' : 'teamRegister')}</a>
     <div className="team-detail-heading"><h2>{selected.number} · {selected.name}</h2><p>{selected.univ}</p></div>
     <div className="team-roster">{selected.slots.map((slot, index) => {
       const change = selected.participant_changes.find((item) => item.slot_no === index + 1)
@@ -162,10 +172,30 @@ export function Teams({ contestId, selectedTeamId, editing = false, displayOffse
     {error && <p role="alert" className="error">{t('overviewRefreshFailed')}</p>}
     <label className="team-search">{t('teamsSearchLabel')}<input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('teamsSearchPlaceholder')} /></label>
     <div className="team-filters" aria-label={t('teamsFilterLabel')}>
-      {(['all', 'registered', 'remaining'] as const).map((value) => <button key={value} type="button" className={filter === value ? 'selected' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{t(({ all: 'teamsFilterAll', registered: 'teamsFilterRegistered', remaining: 'teamsFilterRemaining' } as const)[value])}</button>)}
+      <div role="group" aria-label={t('teamRegistrationState')}>
+        {([['teamsFilterAll', undefined], ['teamsFilterRegistered', true], ['teamsFilterRemaining', false]] as const).map(([label, value]) =>
+          <button key={label} type="button" className={filters.registered === value ? 'selected' : ''}
+            aria-pressed={filters.registered === value} onClick={() => changeFilters({ registered: value })}>{t(label)}</button>)}
+      </div>
+      {([['admitted', 'teamHallAdmission', 'teamAdmitted', 'teamNotAdmitted'],
+        ['disqualified', 'teamDisqualification', 'teamDisqualified', 'teamNoDisqualification']] as const).map(([key, label, yes, no]) =>
+        <label key={key}>{t(label)}
+          <select value={String(filters[key] ?? '')} onChange={({ target }) =>
+            changeFilters({ [key]: target.value === '' ? undefined : target.value === 'true' })}>
+            <option value="">{t('teamsFilterAll')}</option>
+            <option value="true">{t(yes)}</option>
+            <option value="false">{t(no)}</option>
+          </select>
+        </label>)}
+      {(filters.violation || Object.values(snapshot.team_states ?? {}).some(state => state.has_violation)) &&
+        <label className="violation-filter"><input type="checkbox" checked={Boolean(filters.violation)}
+          onChange={({ target }) => changeFilters({ violation: target.checked || undefined })} />{t('overviewViolations')}</label>}
     </div>
-    {teams.length === 0 ? <p>{t('teamsEmpty')}</p> : <div className="team-list">{teams.map((team) => <a key={team.id} className={`team-list-card ${team.registration_id ? (team.free_comment.trim() || team.participant_changes.length ? 'with-comment' : 'registered') : ''}`} href={`${listUrl}/${encodeURIComponent(team.id)}`}>
+    {teams.length === 0 ? <p>{t('teamsEmpty')}</p> : <div className="team-list">{teams.map((team) => <a key={team.id} className={`team-list-card ${team.registration_id ? (team.free_comment.trim() || team.participant_changes.length ? 'with-comment' : 'registered') : ''}`} href={teamUrl(contestId, filters, team.id)}>
       <strong>{team.number} · {team.name}</strong><span>{team.univ}</span><small>{status(team)}</small>
+      {snapshot.team_states?.[team.id] && <small>{t(snapshot.team_states[team.id].admitted ? 'teamAdmitted' : 'teamNotAdmitted')}</small>}
+      {snapshot.team_states?.[team.id]?.has_violation && <strong className="error">{t('teamViolationTitle')}</strong>}
+      {snapshot.team_states?.[team.id]?.disqualified && <strong className="error">{t('teamDisqualified')}</strong>}
     </a>)}</div>}
   </section>
 }

@@ -17,6 +17,12 @@ struct ContestStats {
     total_teams: i64,
     registered_teams: i64,
     registered_with_comment: i64,
+    unregistered_teams: i64,
+    admitted_teams: i64,
+    registered_not_admitted: i64,
+    admitted_not_registered: i64,
+    disqualified_teams: i64,
+    teams_with_violation: i64,
     pending: i64,
     inflight: i64,
     blocked: i64,
@@ -344,10 +350,7 @@ async fn dashboard(
         "SELECT c.id, c.name, c.badge_sheet_id IS NOT NULL AS badges_bound, \
          cb.spreadsheet_id AS checkin_spreadsheet_id, cb.sheet_gid AS checkin_sheet_gid, \
          cb.contest_id IS NOT NULL AS checkin_bound, \
-         (SELECT count(*) FROM teams t WHERE t.contest_id = c.id) AS total_teams, \
-         (SELECT count(*) FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = c.id) AS registered_teams, \
-         (SELECT count(*) FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = c.id \
-           AND (btrim(r.free_comment) <> '' OR EXISTS(SELECT 1 FROM participant_changes p WHERE p.registration_id = r.id AND p.active))) AS registered_with_comment, \
+         counts.*, \
          (SELECT count(*) FROM sheets_outbox o WHERE o.contest_id = c.id AND o.state = 'pending') AS pending, \
          (SELECT count(*) FROM sheets_outbox o WHERE o.contest_id = c.id AND o.state = 'inflight') AS inflight, \
          (SELECT count(*) FROM sheets_outbox o WHERE o.contest_id = c.id AND o.state = 'blocked') AS blocked, \
@@ -355,8 +358,25 @@ async fn dashboard(
          ((SELECT count(*) FROM sheets_conflicts x JOIN sheets_outbox o ON o.id = x.outbox_id WHERE o.contest_id = c.id AND x.resolved_at IS NULL) + \
           (SELECT count(*) FROM sync_conflicts x WHERE x.contest_id = c.id AND x.resolved_at IS NULL)) AS unresolved_conflicts, \
          (SELECT (extract(epoch from max(o.last_delivered_at))*1000)::bigint FROM sheets_outbox o WHERE o.contest_id = c.id) AS last_successful_delivery_ms \
-         FROM contests c LEFT JOIN checkin_bindings cb ON cb.contest_id = c.id ORDER BY c.name, c.id",
+         FROM contests c LEFT JOIN checkin_bindings cb ON cb.contest_id = c.id
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS total_teams,
+                  count(r.id) AS registered_teams,
+                  count(*) FILTER (WHERE r.id IS NULL) AS unregistered_teams,
+                  count(r.id) FILTER (WHERE btrim(r.free_comment) <> '' OR EXISTS (
+                    SELECT 1 FROM participant_changes p WHERE p.registration_id = r.id AND p.active
+                  )) AS registered_with_comment,
+                  count(s.admission_id) AS admitted_teams,
+                  count(r.id) FILTER (WHERE s.admission_id IS NULL) AS registered_not_admitted,
+                  count(s.admission_id) FILTER (WHERE r.id IS NULL) AS admitted_not_registered,
+                  count(s.disqualification_id) AS disqualified_teams,
+                  count(*) FILTER (WHERE s.has_violation) AS teams_with_violation
+           FROM team_action_state s LEFT JOIN registrations r ON r.team_id = s.team_id
+           WHERE s.contest_id = c.id
+         ) counts
+         WHERE $1::uuid IS NULL OR c.id = $1 ORDER BY c.name, c.id",
     )
+    .bind(query.contest_id)
     .fetch_all(pool)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -369,6 +389,12 @@ async fn dashboard(
         contests.push(ContestStats {
             id: row.get("id"), name: row.get("name"), total_teams: row.get("total_teams"),
             registered_teams: row.get("registered_teams"), registered_with_comment: row.get("registered_with_comment"),
+            unregistered_teams: row.get("unregistered_teams"),
+            admitted_teams: row.get("admitted_teams"),
+            registered_not_admitted: row.get("registered_not_admitted"),
+            admitted_not_registered: row.get("admitted_not_registered"),
+            disqualified_teams: row.get("disqualified_teams"),
+            teams_with_violation: row.get("teams_with_violation"),
             pending, inflight, blocked, undelivered, unresolved_conflicts,
             last_successful_delivery_ms: row.get("last_successful_delivery_ms"),
             checkin_bound: row.get("checkin_bound"),

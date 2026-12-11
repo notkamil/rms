@@ -15,7 +15,11 @@ export type Team = {
   participant_changes: ParticipantChange[]; received_materials: string[]; sheets_state: string | null
 }
 
-export type TeamSnapshot = { teams: Team[]; material_types: { key: string }[] }
+export type TeamSnapshot = {
+  teams: Team[]
+  material_types: { key: string }[]
+  team_states?: Record<string, { admitted: boolean; disqualified: boolean; has_violation: boolean }>
+}
 
 export type RegistrationState = {
   version: number

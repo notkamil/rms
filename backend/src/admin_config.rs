@@ -70,19 +70,73 @@ pub(crate) fn router() -> Router<AuthState> {
         .route("/api/admin/badges/links/{id}/remove", post(unlink_badges))
 }
 
+#[derive(Serialize)]
+struct TeamFlags {
+    admitted: bool,
+    disqualified: bool,
+    has_violation: bool,
+}
+
+#[derive(Serialize)]
+struct AdminTeams {
+    #[serde(flatten)]
+    snapshot: team_store::ContestSnapshot,
+    team_states: HashMap<Uuid, TeamFlags>,
+}
+
 async fn list_contest_teams(
     State(state): State<AuthState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<(HeaderMap, Json<team_store::ContestSnapshot>), StatusCode> {
+) -> Result<(HeaderMap, Json<AdminTeams>), StatusCode> {
     admin_auth::authenticate(&state, &headers).await?;
-    let snapshot = team_store::snapshot(&state.pool, id)
+    // Registration and the admission filters must describe the same instant.
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let snapshot = team_store::snapshot_on(&mut tx, id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((response_headers, Json(snapshot)))
+    let team_states = sqlx::query(
+        "SELECT team_id, admission_id IS NOT NULL AS admitted,
+                disqualification_id IS NOT NULL AS disqualified, has_violation
+         FROM team_action_state WHERE contest_id = $1",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .into_iter()
+    .map(|row| {
+        (
+            row.get("team_id"),
+            TeamFlags {
+                admitted: row.get("admitted"),
+                disqualified: row.get("disqualified"),
+                has_violation: row.get("has_violation"),
+            },
+        )
+    })
+    .collect();
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        response_headers,
+        Json(AdminTeams {
+            snapshot,
+            team_states,
+        }),
+    ))
 }
 
 pub(crate) fn sheet_access<'a>(state: &'a AuthState, kind: &str) -> SheetAccess<'a> {

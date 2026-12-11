@@ -404,9 +404,33 @@ async fn an_offline_fact_only_overrides_an_unseen_disqualification() {
     let mut offline = mark(0, true, false);
     offline["offline_passage"] = json!(true);
     offline["occurred_at_ms"] = json!(1234);
-    assert_eq!(f.action("1", &offline, 200).await["sequence"], 2);
+    let receipt = f.action("1", &offline, 200).await;
+    assert_eq!(receipt["sequence"], 2);
+    let position = change_feed::position(&f.pool).await.unwrap();
+    assert_eq!(f.action("1", &offline, 200).await, receipt);
+    f.assert_incident(true).await;
+    assert_eq!(change_feed::position(&f.pool).await.unwrap(), position);
     let state = f.state().await;
     assert_eq!(state["active_disqualification"]["reason"], "Review");
+    let original_ban = &state["active_disqualification"]["id"];
+    assert_eq!(
+        state["latest_admission"]["disqualification_id"],
+        *original_ban
+    );
+    assert_eq!(
+        state["latest_admission"]["actor_name"],
+        "Registrar 1111#1111"
+    );
+    assert_eq!(
+        state["active_disqualification"]["actor_name"],
+        "admin:legacy"
+    );
+    assert!(
+        state["latest_admission"]["received_at_ms"]
+            .as_i64()
+            .unwrap()
+            > 1234
+    );
     assert_eq!(state["latest_admission"]["occurred_at_ms"], 1234);
     assert_eq!(
         state["latest_admission"]["warnings"],
@@ -425,12 +449,20 @@ async fn an_offline_fact_only_overrides_an_unseen_disqualification() {
         200,
     )
     .await;
+    f.assert_incident(false).await;
     f.action(
         "admin",
         &decision("disqualification.apply", 3, "Different decision"),
         200,
     )
     .await;
+    f.assert_incident(false).await;
+    let updated = f.state().await;
+    assert_ne!(updated["active_disqualification"]["id"], *original_ban);
+    assert_eq!(
+        updated["latest_admission"]["disqualification_id"],
+        *original_ban
+    );
     // The device can have advanced its cache past the submitted snapshot
     // before this response arrives. Tie the ban to the server's actual state.
     let stale = mark(0, true, false);
@@ -566,30 +598,44 @@ async fn cancellation_keeps_the_ban_and_clears_only_the_active_incident() {
     offline["offline_passage"] = json!(true);
     f.action("1", &offline, 200).await;
     let state = f.state().await;
-    assert_eq!(state["has_violation"], true);
-    let replay = icpc_check_in_backend::team_replay::replay(&mut f.pool.acquire().await.unwrap())
-        .await
-        .unwrap();
-    assert!(replay[&(f.contest, f.team)].has_violation);
+    f.assert_incident(true).await;
     assert_eq!(
         state["latest_admission"]["disqualification_id"],
         state["active_disqualification"]["id"]
     );
     f.action("admin", &decision("admission.cancel", 2, "Resolved"), 200)
         .await;
+    f.assert_incident(false).await;
     offline["operation_id"] = json!(Uuid::new_v4());
-    f.action("1", &offline, 200).await;
+    assert_eq!(f.action("1", &offline, 200).await["late"], true);
     let state = f.state().await;
-    assert_eq!(state["has_violation"], false);
-    let replay = icpc_check_in_backend::team_replay::replay(&mut f.pool.acquire().await.unwrap())
-        .await
-        .unwrap();
-    assert!(!replay[&(f.contest, f.team)].has_violation);
+    f.assert_incident(false).await;
     assert_eq!(state["active_disqualification"]["reason"], "Eligibility");
     assert!(state["latest_admission"].is_null());
     assert_eq!(
         state["history"][1]["disqualification_id"],
         state["active_disqualification"]["id"]
+    );
+    let late = &state["history"][3];
+    assert_eq!(late["late"], true);
+    assert_eq!(late["warnings"], json!(["unregistered", "late"]));
+    assert_eq!(
+        late["disqualification_id"],
+        state["active_disqualification"]["id"]
+    );
+    let replay = icpc_check_in_backend::team_replay::replay(&mut f.pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let projection = &replay[&(f.contest, f.team)];
+    assert!(projection.latest_admission.is_none());
+    assert_eq!(
+        projection
+            .active_disqualification
+            .as_ref()
+            .unwrap()
+            .id
+            .to_string(),
+        late["disqualification_id"]
     );
     let active: bool =
         sqlx::query_scalar("SELECT has_violation FROM team_action_state WHERE team_id=$1")
@@ -598,4 +644,162 @@ async fn cancellation_keeps_the_ban_and_clears_only_the_active_incident() {
             .await
             .unwrap();
     assert!(!active);
+}
+
+impl Fixture {
+    async fn assert_incident(&self, expected: bool) {
+        let team_id = self.team.to_string();
+        assert_eq!(
+            self.dashboard().await["teams_with_violation"],
+            u8::from(expected)
+        );
+        assert_eq!(
+            self.teams().await["team_states"][&team_id]["has_violation"],
+            expected
+        );
+        assert_eq!(self.state().await["has_violation"], expected);
+        let mobile = self
+            .request(
+                &format!("/api/contests/{}/team-states", self.contest),
+                "1",
+                None,
+                200,
+            )
+            .await;
+        let team = mobile["teams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["team_id"] == team_id)
+            .unwrap();
+        assert_eq!(team["has_violation"], expected);
+        let replay =
+            icpc_check_in_backend::team_replay::replay(&mut self.pool.acquire().await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(replay[&(self.contest, self.team)].has_violation, expected);
+    }
+
+    async fn dashboard(&self) -> Value {
+        let response = self
+            .request(
+                &format!("/api/admin/dashboard?contest_id={}", self.contest),
+                "admin",
+                None,
+                200,
+            )
+            .await;
+        let contests = response["contests"].as_array().unwrap();
+        assert_eq!(contests.len(), 1);
+        assert_eq!(contests[0]["id"], self.contest.to_string());
+        contests[0].clone()
+    }
+
+    async fn teams(&self) -> Value {
+        self.request(
+            &format!("/api/admin/contests/{}/teams", self.contest),
+            "admin",
+            None,
+            200,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 17"]
+async fn dashboard_counts_match_current_team_membership_after_repeats_cancellation_and_registration()
+ {
+    let mut f = Fixture::new().await;
+    // Rounds A and B already contain these same team numbers.
+    let contest = Uuid::new_v4();
+    sqlx::query("INSERT INTO contests (id, name) VALUES ($1,'Final')")
+        .bind(contest)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO checkin_bindings (contest_id, spreadsheet_id, sheet_gid, spreadsheet_url, column_mapping)
+        SELECT $1,'TEST_FINAL',0,'https://example.invalid/final',column_mapping FROM checkin_bindings LIMIT 1")
+        .bind(contest).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO teams (id,contest_id,number,source_revision)
+        SELECT gen_random_uuid(), $1, lpad(n::text,3,'0'),1 FROM generate_series(1,120) n",
+    )
+    .bind(contest)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.contest = contest;
+    f.enable().await;
+    let teams: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM teams WHERE contest_id=$1 ORDER BY number")
+            .bind(contest)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    let register = |team| {
+        let before = icpc_check_in_backend::registration_conflicts::RegistrationSnapshot::empty(1);
+        let mut after = before.clone();
+        after.version = 1;
+        (
+            format!("/api/admin/contests/{contest}/teams/{team}/registration"),
+            json!({"operation_id":Uuid::new_v4(),"before":before,"after":after}),
+        )
+    };
+    for (i, team) in teams.iter().copied().enumerate() {
+        f.team = team;
+        if i < 115 {
+            let (path, body) = register(team);
+            f.request(&path, "admin", Some(&body), 200).await;
+        }
+        if i < 106 || (115..117).contains(&i) {
+            f.action("admin", &mark(i64::from(i < 115), i >= 115, false), 200)
+                .await;
+        }
+    }
+    f.team = teams[0];
+    f.action("admin", &mark(2, false, true), 200).await;
+    f.action(
+        "admin",
+        &decision("disqualification.apply", 3, "Review"),
+        200,
+    )
+    .await;
+    let stats = f.dashboard().await;
+    for (key, count) in [
+        ("total_teams", 120),
+        ("registered_teams", 115),
+        ("unregistered_teams", 5),
+        ("admitted_teams", 108),
+        ("registered_not_admitted", 9),
+        ("admitted_not_registered", 2),
+        ("disqualified_teams", 1),
+        ("teams_with_violation", 0),
+    ] {
+        assert_eq!(stats[key], count, "{key}");
+    }
+    let list = f.teams().await;
+    assert_eq!(list["teams"].as_array().unwrap().len(), 120);
+    for (i, team) in list["teams"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(team["id"], teams[i].to_string());
+        assert_eq!(team["registration_id"].is_string(), i < 115);
+        let flags = &list["team_states"][team["id"].as_str().unwrap()];
+        assert_eq!(flags["admitted"], i < 106 || (115..117).contains(&i));
+        assert_eq!(flags["disqualified"], i == 0);
+    }
+    f.team = teams[1];
+    f.action("admin", &decision("admission.cancel", 2, "Wrong team"), 200)
+        .await;
+    let stats = f.dashboard().await;
+    assert_eq!(stats["admitted_teams"], 107);
+    assert_eq!(stats["registered_not_admitted"], 10);
+    f.action("admin", &mark(3, false, false), 200).await;
+    let (path, body) = register(teams[115]);
+    f.request(&path, "admin", Some(&body), 200).await;
+    let stats = f.dashboard().await;
+    assert_eq!(stats["registered_teams"], 116);
+    assert_eq!(stats["unregistered_teams"], 4);
+    assert_eq!(stats["admitted_teams"], 108);
+    assert_eq!(stats["admitted_not_registered"], 1);
+    assert_eq!(stats["registered_not_admitted"], 9);
 }

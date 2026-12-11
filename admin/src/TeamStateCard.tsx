@@ -41,6 +41,7 @@ const sourceLabels = {
 const timeLabels = { server: 'teamServerTime', device: 'teamDeviceTime', migration: 'teamTransferTime' } as const
 
 function Entries({ entries, offset }: { entries: HistoryEntry[]; offset: number }) {
+  const decisions = new Map(entries.filter(entry => entry.kind === 'disqualification.applied').map(entry => [entry.id, entry]))
   return <div className="history-list">{entries.map((entry) =>
     <details key={entry.id}>
       <summary>{t(sourceLabels[entry.source])} · {displayTime(entry.occurred_at_ms, offset)} · {entry.actor_name} · {entry.operation_kind ?? entry.kind}
@@ -51,10 +52,22 @@ function Entries({ entries, offset }: { entries: HistoryEntry[]; offset: number 
       {entry.warnings?.includes('unregistered') && <p>{t('teamAdmittedUnregistered')}</p>}
       {entry.warnings?.includes('repeat') && <p>{t('teamAdmittedAgain')}</p>}
       {entry.warnings?.includes('disqualified_offline') && <p>{t('teamOfflineViolation')}</p>}
+      {entry.disqualification_id && <LinkedDecision id={entry.disqualification_id}
+        decision={decisions.get(entry.disqualification_id)} offset={offset} />}
       <p>{t('auditEventId', { id: entry.id })}</p>
       {entry.before_state != null && <><h4>{t('before')}</h4><pre>{JSON.stringify(entry.before_state, null, 2)}</pre></>}
       {entry.after_state != null && <><h4>{t('after')}</h4><pre>{JSON.stringify(entry.after_state, null, 2)}</pre></>}
     </details>)}</div>
+}
+
+function LinkedDecision({ id, decision, offset }: { id: string; decision?: HistoryEntry; offset: number }) {
+  return <blockquote>
+    {decision && <>
+      <p>{t('teamLinkedDisqualification', { actor: decision.actor_name, time: displayTime(decision.occurred_at_ms, offset), reason: decision.reason ?? '' })}</p>
+      <p>{t('teamReceivedAt', { time: displayTime(decision.received_at_ms, offset) })}</p>
+    </>}
+    <p>{t('teamDisqualification')} · {t('auditEventId', { id })}</p>
+  </blockquote>
 }
 
 function TeamActions({ state, csrfToken, onRefresh, stale }: {
@@ -186,6 +199,11 @@ export function TeamStateCard({ contestId, teamId, displayOffsetMinutes, refresh
   const service = state.history.filter((entry) => entry.source === 'service')
   return <>
     {loadError}
+    {state.has_violation && admission && disqualification && <div className="team-admission-warning" role="alert" aria-label={t('teamViolationTitle')}>
+      <strong>{t('teamViolationTitle')}</strong>
+      <p>{t('teamViolationSummary', { actor: admission.actor_name, time: displayTime(admission.occurred_at_ms, displayOffsetMinutes),
+        reason: disqualification.reason ?? '' })}</p>
+    </div>}
     <div className="team-registration-facts">
       <p><span>{t('teamRegistrationState')}</span><strong>{t(state.registration_id ? 'teamsRegistered' : 'teamsNotRegistered')}</strong></p>
       <p><span>{t('teamHallAdmission')}</span><strong>{admission

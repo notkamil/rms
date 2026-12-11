@@ -353,7 +353,7 @@ impl ActionState {
             "observed_sequence":action.observed_sequence, "offline_passage":action.offline_passage,
             "warnings":warnings, "confirm_unregistered":action.confirm_unregistered,
             "confirm_repeat":action.confirm_repeat, "late":late,
-            "disqualification_id":if late {None} else {self.disqualification_id},
+            "disqualification_id":self.disqualification_id,
         }))
     }
 }

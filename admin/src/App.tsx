@@ -27,7 +27,7 @@ type SettingsSection = 'overview' | 'general' | 'installations' | 'administrator
 type AdminPage = { kind: 'chooser' | 'create' } | { kind: 'settings'; section: SettingsSection } | {
   kind: 'badges'; section: 'overview' | 'requests' | 'access' | 'operations' | 'history' | 'setup'; requestId?: string; newRequest?: boolean; connection?: boolean
 } | {
-  kind: 'contest'; id: string; section: 'overview' | 'teams' | 'access' | 'operations' | 'history'; teamId?: string; editing?: boolean
+  kind: 'contest'; id: string; section: 'overview' | 'teams' | 'access' | 'operations' | 'history'; teamId?: string; editing?: boolean; teamQuery?: string
 }
 
 function pageFromHash(hash: string): AdminPage {
@@ -40,8 +40,9 @@ function pageFromHash(hash: string): AdminPage {
   if (hash === '#/badges/connection' || hash === '#/badges/setup/connection') return { kind: 'badges', section: 'setup', connection: true }
   const badgePage = /^#\/badges\/(requests|access|operations|history|setup)(?:\/([0-9a-fA-F-]+))?$/.exec(hash)
   if (badgePage && (!badgePage[2] || badgePage[1] === 'requests')) return { kind: 'badges', section: badgePage[1] as Extract<AdminPage, { kind: 'badges' }>['section'], requestId: badgePage[2] }
-  const contest = /^#\/contests\/([0-9a-fA-F-]+)\/(overview|teams|access|operations|history)(?:\/([0-9a-fA-F-]+)(?:\/(edit))?)?$/.exec(hash)
-  if (contest && (!contest[3] || contest[2] === 'teams')) return { kind: 'contest', id: contest[1], section: contest[2] as Extract<AdminPage, { kind: 'contest' }>['section'], teamId: contest[3], editing: contest[4] === 'edit' }
+  const [path, teamQuery] = hash.split('?', 2)
+  const contest = /^#\/contests\/([0-9a-fA-F-]+)\/(overview|teams|access|operations|history)(?:\/([0-9a-fA-F-]+)(?:\/(edit))?)?$/.exec(path)
+  if (contest && ((!contest[3] && teamQuery === undefined) || contest[2] === 'teams')) return { kind: 'contest', teamQuery, id: contest[1], section: contest[2] as Extract<AdminPage, { kind: 'contest' }>['section'], teamId: contest[3], editing: contest[4] === 'edit' }
   return { kind: 'chooser' }
 }
 
@@ -306,7 +307,7 @@ export function App() {
             <HallActivation key={`hall-admission:${page.id}`} contestId={page.id} contestName={activeContest.name} csrfToken={session.csrf_token} />
             <EventExport key={`event-export:${page.id}`} contestId={page.id} csrfToken={session.csrf_token} onDraftCleared={() => { dirtyRef.current = false }} />
           </>}
-          {page.section === 'teams' && <Teams key={page.id} contestId={page.id} selectedTeamId={page.teamId} editing={page.editing}
+          {page.section === 'teams' && <Teams key={page.id} contestId={page.id} teamQuery={page.teamQuery} selectedTeamId={page.teamId} editing={page.editing}
             displayOffsetMinutes={displayOffsetMinutes} csrfToken={session.csrf_token} onDraftCleared={() => { dirtyRef.current = false }} />}
           {page.section === 'access' && <AccessSetup key={page.id} csrfToken={session.csrf_token} scope="contest" contestId={page.id} onDraftCleared={() => { dirtyRef.current = false }} />}
           {page.section === 'operations' && <Dashboard csrfToken={session.csrf_token} displayOffsetMinutes={displayOffsetMinutes} view="operations" contestId={page.id} />}

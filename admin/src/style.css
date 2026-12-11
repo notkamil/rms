@@ -259,7 +259,11 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .contest-teams { padding: 0.45rem 0; }
 .team-search { max-width: 35rem; font-weight: 600; }
 .team-search input { margin-top: 0.4rem; width: 100%; box-sizing: border-box; font-weight: 400; }
-.team-filters { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0.8rem 0 1rem; }
+.team-filters [role="group"] { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.team-filters label { display: grid; gap: 0.3rem; margin: 0; }
+.team-filters .violation-filter { display: flex; align-items: center; min-height: 2.5rem; color: var(--text-error); }
+.team-filters select { margin: 0; width: auto; }
+.team-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 0.9rem; margin: 0.8rem 0 1rem; }
 .team-filters button { margin: 0; }
 .team-filters .selected { border-color: #315d9b; background: #dce8f9; color: #172f54; }
 .team-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); gap: 0.75rem; }
@@ -313,6 +317,7 @@ td, th { border: 1px solid var(--border-subtle); padding: 0.4rem; text-align: le
 .overview-facts dt { color: #4a5870; }
 .overview-facts dd { margin: 0; font-weight: 650; text-align: right; overflow-wrap: anywhere; }
 .overview-configuration { grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 0.35rem; }
+.overview-facts .overview-violation dt, .overview-violation a { color: var(--text-error); font-weight: 700; }
 .overview-attention { color: var(--text-error); }
 @media (max-width: 48rem) { .overview-content { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 .badge-overview, .badge-operations, .badge-requests, .badge-history { padding: 0.45rem 0; }

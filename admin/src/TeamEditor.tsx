@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { t } from './i18n'
 import { autoComment } from './teamSummary'
+import { teamUrl } from './teamFilters'
 import type { ParticipantChange, RegistrationState, Team } from './teamTypes'
 
 type Result = { outcome: 'accepted' | 'conflict' | 'rejected'; reason?: string }
@@ -24,8 +25,8 @@ function stateOf(team: Team): RegistrationState {
 
 function draftChanges(team: Team) { return team.participant_changes.map((change) => ({ ...change })) }
 
-export function TeamEditor({ contestId, team, materialTypes, csrfToken, onDraftCleared, onSaved, onConflict }: {
-  contestId: string; team: Team; materialTypes: { key: string }[]; csrfToken: string
+export function TeamEditor({ contestId, team, detailUrl = teamUrl(contestId, {}, team.id), materialTypes, csrfToken, onDraftCleared, onSaved, onConflict }: {
+  contestId: string; team: Team; detailUrl?: string; materialTypes: { key: string }[]; csrfToken: string
   onDraftCleared?: () => void; onSaved: (version: number) => void; onConflict?: () => void
 }) {
   const [base, setBase] = useState(team)
@@ -113,7 +114,6 @@ export function TeamEditor({ contestId, team, materialTypes, csrfToken, onDraftC
     } finally { setBusy(false) }
   }
 
-  const detailUrl = `#/contests/${encodeURIComponent(contestId)}/teams/${encodeURIComponent(team.id)}`
   const draftAutoComment = autoComment(changes.filter((change) => change.kind === 'absent'
     ? !!change.absence_reason_text?.trim()
     : !!(change.replacement_name?.trim() || change.replacement_surname?.trim())))
