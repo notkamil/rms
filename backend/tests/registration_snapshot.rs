@@ -165,6 +165,7 @@ async fn registration_snapshot_tracks_accepted_operations_and_retains_cancelled_
 
     confirm["operation_id"] = json!(Uuid::new_v4());
     confirm["organizer_comment_ack"] = json!(true);
+    confirm["occurred_at_ms"] = json!(1735787045123_i64);
     let accepted = post(&app, &route, &token, &confirm, StatusCode::OK).await;
     let first = snapshot(&pool, contest, team).await.unwrap();
     assert_eq!(
@@ -258,7 +259,8 @@ async fn registration_snapshot_tracks_accepted_operations_and_retains_cancelled_
     assert_eq!(mark.updated_by_admin_id, None);
     assert_eq!(mark.updated_at, issued.updated_at);
 
-    let note = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,"base_version":2,"free_comment":" Follow up "});
+    let note = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,"base_version":2,
+        "free_comment":" Follow up ","occurred_at_ms":1735787045122_i64});
     let receipt = post(
         &app,
         &format!("{route}/comment"),
@@ -332,6 +334,7 @@ async fn registration_snapshot_tracks_accepted_operations_and_retains_cancelled_
     assert_outbox(&pool, team, 4).await;
 
     let resolve = json!({"operation_id":Uuid::new_v4(),"installation_id":installation,"expected_current_version":4,
+        "occurred_at_ms":1735787045128_i64,
         "chosen_snapshot":{"version":4,"source_revision":7,"free_comment":"","received_materials":[],"participant_changes":[]}});
     let resolved = post(
         &app,
@@ -401,4 +404,45 @@ async fn registration_snapshot_tracks_accepted_operations_and_retains_cancelled_
     assert!(updated.materials[0].received);
     assert_eq!(updated.materials[0].updated_by, Some(installation));
     assert_outbox(&pool, team, 6).await;
+    let events: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(e) || jsonb_build_object('ms', (extract(epoch FROM occurred_at) * 1000)::bigint)
+         FROM team_events e WHERE contest_id = $1 ORDER BY sequence",
+    )
+    .bind(contest)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected = [
+        ("registration.confirm", confirm, first),
+        ("materials.receive", late, issued),
+        ("comment.update", note, commented),
+        ("registration.edit", edit, edited),
+        ("conflict.resolve", resolve, final_state),
+        ("materials.update", update, updated),
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (index, (operation, command, snapshot)) in expected.into_iter().enumerate() {
+        let event = &events[index];
+        let kind = if index == 0 {
+            "registration.confirmed"
+        } else {
+            "registration.changed"
+        };
+        assert_eq!(event["team_id"], team.to_string());
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["operation_id"], command["operation_id"]);
+        assert_eq!(event["actor_kind"], "registrar");
+        assert_eq!(event["actor_id"], installation.to_string());
+        assert_eq!(event["sequence"], index + 1);
+        assert_eq!(event["format_version"], 1);
+        if let Some(ms) = command.get("occurred_at_ms") {
+            assert_eq!(event["time_source"], "device");
+            assert_eq!(event["ms"], *ms);
+        } else {
+            assert_eq!(event["time_source"], "server");
+            assert_eq!(event["occurred_at"], event["received_at"]);
+        }
+        assert_eq!(event["payload"]["operation_kind"], operation);
+        assert_eq!(event["payload"]["snapshot"], json!(snapshot));
+    }
 }

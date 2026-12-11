@@ -111,35 +111,6 @@ fn request(resolution: &str, observed: &CheckinProjection) -> ResolveRequest {
     }
 }
 
-async fn cleanup(pool: &PgPool, contest: Uuid, admin: Uuid) {
-    for statement in [
-        "DELETE FROM change_events WHERE contest_id = $1",
-        "DELETE FROM registration_audit WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "DELETE FROM client_operations WHERE contest_id = $1",
-        "DELETE FROM registration_materials WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "DELETE FROM participant_changes WHERE registration_id IN (SELECT r.id FROM registrations r JOIN teams t ON t.id = r.team_id WHERE t.contest_id = $1)",
-        "UPDATE sheets_outbox SET conflict_id = NULL WHERE contest_id = $1",
-        "DELETE FROM sheets_conflicts WHERE outbox_id IN (SELECT id FROM sheets_outbox WHERE contest_id = $1)",
-        "DELETE FROM sheets_outbox WHERE contest_id = $1",
-        "DELETE FROM registrations WHERE team_id IN (SELECT id FROM teams WHERE contest_id = $1)",
-        "DELETE FROM material_types WHERE contest_id = $1",
-        "DELETE FROM checkin_bindings WHERE contest_id = $1",
-        "DELETE FROM teams WHERE contest_id = $1",
-        "DELETE FROM contests WHERE id = $1",
-    ] {
-        sqlx::query(statement)
-            .bind(contest)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("DELETE FROM admin_accounts WHERE id = $1")
-        .bind(admin)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
 async fn manual_conversion_audits_and_unblocks_only_affected_team() {
@@ -201,6 +172,21 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     assert_eq!(mark.updated_by, None);
     assert_eq!(mark.updated_by_admin_id, Some(admin));
     assert_eq!(mark.updated_at, snapshot.updated_at);
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(e) FROM team_events e WHERE team_id = $1")
+            .bind(team)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor_kind"], "admin");
+    assert_eq!(events[0]["actor_id"], admin.to_string());
+    assert_eq!(events[0]["kind"], "registration.changed");
+    assert_eq!(
+        events[0]["payload"]["operation_kind"],
+        "sheets.manual_reconcile"
+    );
+    assert_eq!(events[0]["payload"]["snapshot"], json!(snapshot));
     // Supply the observed row locally in place of a live Google read, then
     // check what an existing client sees through the original HTTP route.
     let response = app_with_dev_token(pool.clone(), Some("test-token".into()))
@@ -251,7 +237,6 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap_err();
     assert_eq!(later.0, StatusCode::CONFLICT);
-    cleanup(&pool, contest, admin).await;
 }
 
 #[tokio::test]
@@ -304,5 +289,11 @@ async fn keep_postgresql_preserves_confirmed_fingerprint_and_approves_one_rewrit
     .await
     .unwrap();
     assert_eq!(resolution, ("keep_postgresql".into(), admin));
-    cleanup(&pool, contest, admin).await;
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM team_events WHERE contest_id = $1")
+            .bind(contest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(event_count, 0);
 }

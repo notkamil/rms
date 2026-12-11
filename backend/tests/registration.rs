@@ -63,7 +63,7 @@ async fn registration_receipt_audit_and_outbox_commit_together() {
         free_comment: String::new(),
         received_materials: vec![],
     };
-    sqlx::query("INSERT INTO registrar_installations (id, display_name, secret_hash, public_code) VALUES ($1,'Registration test',$2,'9542')")
+    sqlx::query("INSERT INTO registrar_installations (id, display_name, secret_hash) VALUES ($1,'Registration test',$2)")
         .bind(request.installation_id).bind(format!("{:064x}", request.installation_id.unwrap().as_u128()))
         .execute(&pool).await.unwrap();
     let rejected = confirm(&pool, contest_id, team_id, &request).await.unwrap();
@@ -354,52 +354,6 @@ async fn registration_receipt_audit_and_outbox_commit_together() {
     assert_eq!(changed_outbox.get::<String, _>("state"), "pending");
     assert_eq!(changed_outbox.get::<i32, _>("attempts"), 1);
 
-    sqlx::query("DELETE FROM sync_conflicts WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM sheets_outbox WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registration_audit WHERE registration_id = $1")
-        .bind(changed.registration_id.unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM participant_changes WHERE registration_id = $1")
-        .bind(changed.registration_id.unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registrations WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM change_events WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM client_operations WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM team_slots WHERE team_id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM teams WHERE id = $1")
-        .bind(changed_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
     let comment_only_team_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO teams (id, contest_id, number, source_revision) VALUES ($1, $2, '059', 1)",
@@ -414,6 +368,38 @@ async fn registration_receipt_audit_and_outbox_commit_together() {
         free_comment: "Comment only".into(),
         ..request.clone()
     };
+    // Two independent actions on the same team share a sequence even when
+    // their clocks disagree. Neither advances this team's registration version.
+    let record = |ms: i64| {
+        let pool = &pool;
+        let actor_id = request.installation_id.unwrap();
+        async move {
+            use icpc_check_in_backend::team_events::{NewEvent, append};
+            let mut tx = pool.begin().await.unwrap();
+            let event = append(
+                &mut tx,
+                NewEvent {
+                    contest_id,
+                    team_id: comment_only_team_id,
+                    operation_id: Uuid::new_v4(),
+                    kind: "example.recorded",
+                    actor_kind: "registrar",
+                    actor_id,
+                    occurred_at_ms: Some(ms),
+                    payload: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            event
+        }
+    };
+    let (first, second) = tokio::join!(record(1735787045123), record(1735787045112));
+    assert_ne!(first.id, second.id);
+    let mut sequences = [first.sequence, second.sequence];
+    sequences.sort();
+    assert_eq!(sequences, [1, 2]);
     let comment_only = confirm(
         &pool,
         contest_id,
@@ -423,6 +409,14 @@ async fn registration_receipt_audit_and_outbox_commit_together() {
     .await
     .unwrap();
     assert_eq!(comment_only.status.as_deref(), Some("REG WITH COMM"));
+    assert_eq!(comment_only.version, Some(1));
+    let sequence: i64 =
+        sqlx::query_scalar("SELECT sequence FROM team_events WHERE operation_id = $1")
+            .bind(comment_only_request.operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sequence, 3);
     assert_eq!(
         count(
             &pool,
@@ -441,85 +435,4 @@ async fn registration_receipt_audit_and_outbox_commit_together() {
             .unwrap();
     let comment_after: serde_json::Value = comment_audit.get("after_state");
     assert_eq!(comment_after["comment"], "Comment only");
-    sqlx::query("DELETE FROM sheets_outbox WHERE team_id = $1")
-        .bind(comment_only_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registration_audit WHERE registration_id = $1")
-        .bind(comment_only.registration_id.unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registrations WHERE team_id = $1")
-        .bind(comment_only_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM change_events WHERE team_id = $1")
-        .bind(comment_only_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM client_operations WHERE team_id = $1")
-        .bind(comment_only_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM teams WHERE id = $1")
-        .bind(comment_only_team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    sqlx::query("DELETE FROM sync_conflicts WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM sheets_outbox WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registration_audit WHERE registration_id = $1")
-        .bind(accepted.registration_id.unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registrations WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM change_events WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM client_operations WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM teams WHERE id = $1")
-        .bind(team_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM checkin_bindings WHERE contest_id = $1")
-        .bind(contest_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM contests WHERE id = $1")
-        .bind(contest_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM registrar_installations WHERE id = $1")
-        .bind(request.installation_id)
-        .execute(&pool)
-        .await
-        .unwrap();
 }

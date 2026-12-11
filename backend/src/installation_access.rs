@@ -297,18 +297,47 @@ fn operation_status(result: &RegistrationResult) -> StatusCode {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct PhoneCommand<T> {
+    #[serde(flatten)]
+    pub command: T,
+    occurred_at_ms: Option<i64>,
+}
+
+impl<T> PhoneCommand<T> {
+    pub(crate) fn submission(&self) -> Result<registration::Submission, StatusCode> {
+        if self
+            .occurred_at_ms
+            .is_some_and(|ms| !crate::team_events::valid_occurred_at_ms(ms))
+        {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        Ok(registration::Submission {
+            occurred_at_ms: self.occurred_at_ms,
+            ..Default::default()
+        })
+    }
+}
+
 async fn confirm_registration(
     State(pool): State<PgPool>,
     Path((contest_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(request): Json<registration::ConfirmRegistration>,
+    Json(request): Json<PhoneCommand<registration::ConfirmRegistration>>,
 ) -> Result<(StatusCode, Json<RegistrationResult>), StatusCode> {
-    if Some(authenticate(&pool, &headers).await?) != request.installation_id {
+    if Some(authenticate(&pool, &headers).await?) != request.command.installation_id {
         return Err(StatusCode::FORBIDDEN);
     }
-    let result = registration::confirm_with_access(&pool, contest_id, team_id, &request, true)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = registration::confirm_submission(
+        &pool,
+        contest_id,
+        team_id,
+        &request.command,
+        true,
+        request.submission()?,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((operation_status(&result), Json(result)))
 }
 
@@ -316,7 +345,7 @@ async fn edit_registration(
     State(pool): State<PgPool>,
     Path((contest_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(request): Json<registration_update::UpdateRegistration>,
+    Json(request): Json<PhoneCommand<registration_update::UpdateRegistration>>,
 ) -> Result<(StatusCode, Json<RegistrationResult>), StatusCode> {
     authenticated_update(
         pool,
@@ -333,7 +362,7 @@ async fn update_materials(
     State(pool): State<PgPool>,
     Path((contest_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(request): Json<registration_update::UpdateRegistration>,
+    Json(request): Json<PhoneCommand<registration_update::UpdateRegistration>>,
 ) -> Result<(StatusCode, Json<RegistrationResult>), StatusCode> {
     authenticated_update(
         pool,
@@ -350,7 +379,7 @@ async fn update_comment(
     State(pool): State<PgPool>,
     Path((contest_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(request): Json<registration_update::UpdateRegistration>,
+    Json(request): Json<PhoneCommand<registration_update::UpdateRegistration>>,
 ) -> Result<(StatusCode, Json<RegistrationResult>), StatusCode> {
     authenticated_update(
         pool,
@@ -368,16 +397,23 @@ async fn authenticated_update(
     contest_id: Uuid,
     team_id: Uuid,
     headers: HeaderMap,
-    request: registration_update::UpdateRegistration,
+    request: PhoneCommand<registration_update::UpdateRegistration>,
     kind: UpdateKind,
 ) -> Result<(StatusCode, Json<RegistrationResult>), StatusCode> {
-    if Some(authenticate(&pool, &headers).await?) != request.installation_id {
+    if Some(authenticate(&pool, &headers).await?) != request.command.installation_id {
         return Err(StatusCode::FORBIDDEN);
     }
-    let result =
-        registration_update::update_with_access(&pool, contest_id, team_id, kind, &request, true)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = registration_update::update_submission(
+        &pool,
+        contest_id,
+        team_id,
+        kind,
+        &request.command,
+        true,
+        request.submission()?,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((operation_status(&result), Json(result)))
 }
 

@@ -24,6 +24,16 @@ pub struct ConfirmRegistration {
     pub received_materials: Vec<String>,
 }
 
+/// Transport metadata stays separate from the legacy typed command and its hash.
+/// Only the intake worker supplies a queue position.
+#[derive(Default)]
+pub(crate) struct Submission {
+    pub before: Option<RegistrationSnapshot>,
+    pub after: Option<RegistrationSnapshot>,
+    pub occurred_at_ms: Option<i64>,
+    pub intake_position: Option<i64>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RegistrationActor {
     Registrar(Uuid),
@@ -132,6 +142,29 @@ pub async fn confirm_with_snapshots(
     submitted_before: Option<RegistrationSnapshot>,
     submitted_after: Option<RegistrationSnapshot>,
 ) -> Result<RegistrationResult, String> {
+    confirm_submission(
+        pool,
+        contest_id,
+        team_id,
+        request,
+        require_grant,
+        Submission {
+            before: submitted_before,
+            after: submitted_after,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn confirm_submission(
+    pool: &PgPool,
+    contest_id: Uuid,
+    team_id: Uuid,
+    request: &ConfirmRegistration,
+    require_grant: bool,
+    submission: Submission,
+) -> Result<RegistrationResult, String> {
     let actor =
         RegistrationActor::Registrar(request.installation_id.ok_or("installation_id_required")?);
     confirm_internal(
@@ -140,8 +173,7 @@ pub async fn confirm_with_snapshots(
         team_id,
         request,
         require_grant,
-        submitted_before,
-        submitted_after,
+        submission,
         actor,
     )
     .await
@@ -165,24 +197,31 @@ pub async fn confirm_as_admin(
         team_id,
         request,
         false,
-        Some(before),
-        Some(after),
+        Submission {
+            before: Some(before),
+            after: Some(after),
+            ..Default::default()
+        },
         RegistrationActor::Admin(admin_id),
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn confirm_internal(
     pool: &PgPool,
     contest_id: Uuid,
     team_id: Uuid,
     request: &ConfirmRegistration,
     require_grant: bool,
-    submitted_before: Option<RegistrationSnapshot>,
-    submitted_after: Option<RegistrationSnapshot>,
+    submission: Submission,
     actor: RegistrationActor,
 ) -> Result<RegistrationResult, String> {
+    let Submission {
+        before: submitted_before,
+        after: submitted_after,
+        occurred_at_ms,
+        intake_position,
+    } = submission;
     let admin_payload = matches!(actor, RegistrationActor::Admin(_)).then(|| {
         serde_json::json!({"command": request, "before_snapshot": submitted_before, "after_snapshot": submitted_after})
     });
@@ -600,6 +639,13 @@ async fn confirm_internal(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        crate::team_events::append_registration(
+            &mut tx,
+            request.operation_id,
+            occurred_at_ms,
+            intake_position,
+        )
+        .await?;
     }
     crate::change_feed::append(&mut tx, contest_id, team_id, &response).await?;
     tx.commit().await.map_err(|e| e.to_string())?;

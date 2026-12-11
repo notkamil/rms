@@ -39,7 +39,7 @@ jobs:
             admin_auth admin_badges admin_config admin_dashboard admin_team_corrections \
             badge_requests change_feed checkin_conflicts device_conflicts health \
             import_snapshot installation_access operation_intake registration \
-            registration_snapshot registration_updates replacement_badges schema text_edge_cases; do
+            registration_snapshot registration_updates replacement_badges schema team_events_migration text_edge_cases; do
             database="ci_${test}_test"
             docker exec "${{ job.services.postgres.id }}" createdb -U checkin "$database"
             TEST_DATABASE_URL="postgres://checkin:checkin_ci@127.0.0.1:5432/$database" \

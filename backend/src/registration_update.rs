@@ -6,7 +6,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
-    registration::{RegistrationActor, RegistrationResult},
+    registration::{RegistrationActor, RegistrationResult, Submission},
     registration_conflicts::{self, RegistrationSnapshot, ResolutionRequest},
     registration_domain::{
         ChangeKind, ParticipantChangeInput, RecordedChange, registration_comment,
@@ -117,19 +117,14 @@ pub async fn update_with_access(
     request: &UpdateRegistration,
     require_grant: bool,
 ) -> Result<RegistrationResult, String> {
-    let actor =
-        RegistrationActor::Registrar(request.installation_id.ok_or("installation_id_required")?);
-    update_internal(
+    update_submission(
         pool,
         contest_id,
         team_id,
         kind,
         request,
         require_grant,
-        None,
-        None,
-        None,
-        actor,
+        Submission::default(),
     )
     .await
 }
@@ -145,6 +140,31 @@ pub async fn update_with_snapshots(
     before: Option<RegistrationSnapshot>,
     after: Option<RegistrationSnapshot>,
 ) -> Result<RegistrationResult, String> {
+    update_submission(
+        pool,
+        contest_id,
+        team_id,
+        kind,
+        request,
+        require_grant,
+        Submission {
+            before,
+            after,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn update_submission(
+    pool: &PgPool,
+    contest_id: Uuid,
+    team_id: Uuid,
+    kind: UpdateKind,
+    request: &UpdateRegistration,
+    require_grant: bool,
+    submission: Submission,
+) -> Result<RegistrationResult, String> {
     let actor =
         RegistrationActor::Registrar(request.installation_id.ok_or("installation_id_required")?);
     update_internal(
@@ -154,8 +174,7 @@ pub async fn update_with_snapshots(
         kind,
         request,
         require_grant,
-        before,
-        after,
+        submission,
         None,
         actor,
     )
@@ -181,8 +200,11 @@ pub async fn update_as_admin(
         UpdateKind::Edit,
         request,
         false,
-        Some(before),
-        Some(after),
+        Submission {
+            before: Some(before),
+            after: Some(after),
+            ..Default::default()
+        },
         None,
         RegistrationActor::Admin(admin_id),
     )
@@ -196,6 +218,27 @@ pub async fn resolve_conflict(
     request: &ResolutionRequest,
     actor_kind: &'static str,
     actor_id: Uuid,
+) -> Result<RegistrationResult, String> {
+    resolve_submission(
+        pool,
+        contest_id,
+        conflict_id,
+        request,
+        actor_kind,
+        actor_id,
+        Submission::default(),
+    )
+    .await
+}
+
+pub(crate) async fn resolve_submission(
+    pool: &PgPool,
+    contest_id: Uuid,
+    conflict_id: Uuid,
+    request: &ResolutionRequest,
+    actor_kind: &'static str,
+    actor_id: Uuid,
+    submission: Submission,
 ) -> Result<RegistrationResult, String> {
     let team_id: Option<Uuid> =
         sqlx::query_scalar("SELECT team_id FROM sync_conflicts WHERE id = $1 AND contest_id = $2")
@@ -228,8 +271,10 @@ pub async fn resolve_conflict(
         UpdateKind::Resolve,
         &command,
         actor_kind == "registrar",
-        None,
-        Some(request.chosen_snapshot.clone()),
+        Submission {
+            after: Some(request.chosen_snapshot.clone()),
+            ..submission
+        },
         Some(ResolutionContext {
             conflict_id,
             actor_kind,
@@ -248,11 +293,16 @@ async fn update_internal(
     kind: UpdateKind,
     request: &UpdateRegistration,
     require_grant: bool,
-    submitted_before: Option<RegistrationSnapshot>,
-    submitted_after: Option<RegistrationSnapshot>,
+    submission: Submission,
     resolution: Option<ResolutionContext>,
     actor: RegistrationActor,
 ) -> Result<RegistrationResult, String> {
+    let Submission {
+        before: submitted_before,
+        after: submitted_after,
+        occurred_at_ms,
+        intake_position,
+    } = submission;
     let admin_payload = (matches!(actor, RegistrationActor::Admin(_)) && resolution.is_none()).then(|| {
         serde_json::json!({"command": request, "before_snapshot": submitted_before, "after_snapshot": submitted_after})
     });
@@ -740,6 +790,13 @@ async fn update_internal(
         }
         sqlx::query("UPDATE sheets_outbox SET desired_version = $2, state = CASE WHEN state = 'blocked' THEN state ELSE 'pending' END, next_attempt_at = now(), lease_until = NULL, updated_at = now() WHERE team_id = $1")
             .bind(team_id).bind(next_version).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        crate::team_events::append_registration(
+            &mut tx,
+            request.operation_id,
+            occurred_at_ms,
+            intake_position,
+        )
+        .await?;
     }
     crate::change_feed::append(&mut tx, contest_id, team_id, &result).await?;
     tx.commit().await.map_err(|e| e.to_string())?;

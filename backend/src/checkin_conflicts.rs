@@ -462,6 +462,9 @@ pub async fn resolve_with_observed(
             .bind(serde_json::to_value(current).map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"serialization_error"))?)
             .bind(serde_json::to_value(after).map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR,"serialization_error"))?)
             .execute(&mut *tx).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error"))?;
+        crate::team_events::append_registration(&mut tx, operation_id, None, None)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error"))?;
         change_feed::append(
             &mut tx,
             contest_id,

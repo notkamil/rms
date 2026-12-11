@@ -25,6 +25,8 @@ pub mod registration_update;
 pub mod replacement_badges;
 pub mod sheets;
 pub mod sheets_pacing;
+pub mod team_events;
+pub mod team_replay;
 pub mod team_store;
 
 use axum::{
