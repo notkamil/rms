@@ -167,6 +167,27 @@ async fn replacement_requests_are_atomic_versioned_and_idempotent() {
         original_change_id
     );
     assert_eq!(next.get::<String, _>("name"), "Robin");
+    let registration = icpc_check_in_backend::registration_snapshot::load(
+        &mut pool.acquire().await.unwrap(),
+        contest_id,
+        team_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(registration.participant_changes.len(), 2);
+    for (id, active, name) in [
+        (original_change_id, false, "Avery"),
+        (next.get::<Uuid, _>("participant_change_id"), true, "Robin"),
+    ] {
+        let change = registration
+            .participant_changes
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert_eq!((change.slot_no, change.active), (1, active));
+        assert_eq!(change.replacement_name.as_deref(), Some(name));
+    }
     let next_id: Uuid = next.get("id");
     sqlx::query("UPDATE badge_requests SET status='Printed', version=2 WHERE id=$1")
         .bind(next_id)

@@ -1,13 +1,18 @@
 use std::env;
 
-use axum::http::StatusCode;
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
 use icpc_check_in_backend::{
+    app_with_dev_token,
     checkin_conflicts::{self, ResolveRequest},
     checkin_outbox::CheckinProjection,
-    migrate,
+    migrate, registration_snapshot,
 };
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn fixture() -> (
@@ -149,6 +154,10 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     let preview = detail.manual_conversion_preview.unwrap();
     assert_eq!(preview.free_comment, "Manual note");
     assert_eq!(preview.received_materials, vec!["pack"]);
+    let before = registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+        .await
+        .unwrap()
+        .unwrap();
     let stale = checkin_conflicts::resolve_with_observed(
         &pool,
         conflict,
@@ -159,6 +168,13 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap_err();
     assert_eq!(stale.0, StatusCode::CONFLICT);
+    assert_eq!(
+        registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&before)
+    );
     let accepted = checkin_conflicts::resolve_with_observed(
         &pool,
         conflict,
@@ -169,6 +185,43 @@ async fn manual_conversion_audits_and_unblocks_only_affected_team() {
     .await
     .unwrap();
     assert_eq!(accepted.registration_version, 2);
+    let snapshot = registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest, team)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.id, before.id);
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.free_comment, "Manual note");
+    assert_eq!(snapshot.last_changed_by_id, admin);
+    assert_eq!(snapshot.last_changed_by_kind, "admin");
+    assert_eq!(snapshot.materials.len(), 1);
+    let mark = &snapshot.materials[0];
+    assert_eq!(mark.key, "pack");
+    assert!(mark.received);
+    assert_eq!(mark.updated_by, None);
+    assert_eq!(mark.updated_by_admin_id, Some(admin));
+    assert_eq!(mark.updated_at, snapshot.updated_at);
+    // Supply the observed row locally in place of a live Google read, then
+    // check what an existing client sees through the original HTTP route.
+    let response = app_with_dev_token(pool.clone(), Some("test-token".into()))
+        .oneshot(
+            Request::get(format!("/api/dev/contests/{contest}/snapshot"))
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let client: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap();
+    let updated = &client["teams"][0];
+    assert_eq!(updated["id"], team.to_string());
+    assert_eq!(updated["registration_id"], before.id.to_string());
+    assert_eq!(updated["registration_version"], 2);
+    assert_eq!(updated["free_comment"], "Manual note");
+    assert_eq!(updated["received_materials"], json!(["pack"]));
+    assert_eq!(updated["sheets_state"], "pending");
     let state: (i64, String) =
         sqlx::query_as("SELECT version, free_comment FROM registrations WHERE team_id = $1")
             .bind(team)

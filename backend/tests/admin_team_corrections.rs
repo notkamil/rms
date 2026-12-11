@@ -7,6 +7,7 @@ use icpc_check_in_backend::{
     app_with_config, migrate,
     registration::{ConfirmRegistration, RegistrationResult, confirm_as_admin},
     registration_conflicts::RegistrationSnapshot,
+    registration_snapshot,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Row, postgres::PgPoolOptions};
@@ -156,6 +157,21 @@ async fn admin_registration_and_edit_use_versioned_audit_and_sheets_outbox() {
     .unwrap();
     assert_eq!(edited.outcome, "accepted");
     assert_eq!(edited.version, Some(2));
+    assert_eq!(edited.status.as_deref(), Some("REG WITH COMM"));
+    let snapshot =
+        registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest_id, team_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(Some(snapshot.id), accepted.registration_id);
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.free_comment, "Corrected note");
+    assert_eq!(snapshot.created_by_kind, "admin");
+    assert_eq!(snapshot.created_by_id, admin_id);
+    assert_eq!(snapshot.last_changed_by_kind, "admin");
+    assert_eq!(snapshot.last_changed_by_id, admin_id);
+    assert_eq!(snapshot.organizer_comment_ack_hash, None);
+    assert_eq!(snapshot.organizer_comment_ack_at, None);
 
     let stale_id = Uuid::new_v4();
     let stale_payload = serde_json::json!({"operation_id": stale_id,
@@ -167,6 +183,12 @@ async fn admin_registration_and_edit_use_versioned_audit_and_sheets_outbox() {
             .unwrap();
     assert_eq!(stale_result.outcome, "conflict");
     assert!(stale_result.conflict_id.is_none());
+    assert_eq!(
+        registration_snapshot::load(&mut pool.acquire().await.unwrap(), contest_id, team_id)
+            .await
+            .unwrap(),
+        Some(snapshot)
+    );
 
     let registration = sqlx::query("SELECT version, created_by_kind, created_by_id, last_changed_by_kind, last_changed_by_id FROM registrations WHERE team_id = $1")
         .bind(team_id).fetch_one(&pool).await.unwrap();

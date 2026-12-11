@@ -80,6 +80,21 @@ async fn textual_reason_migration_preserves_existing_reason_and_audit() {
         row.get::<String, _>("absence_reason_text"),
         "Other: Travel delay"
     );
+    let snapshot: serde_json::Value = sqlx::query_scalar(
+        "SELECT snapshot FROM registration_snapshot_v1 WHERE contest_id = $1 AND team_id = $2",
+    )
+    .bind(contest)
+    .bind(team)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(snapshot["id"], registration.to_string());
+    assert_eq!(snapshot["slots"], serde_json::json!([]));
+    let absent = &snapshot["participant_changes"][0];
+    assert_eq!(absent["original_name_snapshot"], "Ada Mercer");
+    assert_eq!(absent["absence_reason_code"], "other");
+    assert_eq!(absent["absence_reason_details"], "Travel delay");
+    assert_eq!(absent["absence_reason_text"], "Other: Travel delay");
     let audit: serde_json::Value =
         sqlx::query_scalar("SELECT after_state FROM registration_audit WHERE operation_id = $1")
             .bind(operation)

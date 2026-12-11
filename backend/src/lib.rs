@@ -20,6 +20,7 @@ pub mod ops_logging;
 pub mod registration;
 pub mod registration_conflicts;
 pub mod registration_domain;
+pub mod registration_snapshot;
 pub mod registration_update;
 pub mod replacement_badges;
 pub mod sheets;
